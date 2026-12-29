@@ -1,24 +1,22 @@
 #!/usr/bin/env python3
-"""Отправить пользователю в Telegram текст из stdin от имени проекта.
+"""Send text from stdin to the Telegram owner on behalf of a project.
 
-  echo "текст" | python3 ccask_send.py --project NAME
+  echo "message" | python3 ccask_send.py --project NAME
 
-Каждое сообщение начинается с «[NAME] », чтобы было видно, кто говорит
-(по умолчанию NAME — имя текущей папки). Длинный текст режется на сообщения
-по 4096 символов. Обычный текст, без parse_mode — ничего не переформатируется.
-Номера отправленных сообщений запоминаются: ответ на такое сообщение реплаем
-уйдёт слушателю этого проекта (ccask_listen.py).
+Each message starts with "[NAME] ". NAME defaults to the current directory name.
+Long text is split into messages of up to 4096 UTF-16 code units. Messages use
+plain text. Stored message IDs let ccask_listen.py route replies to the project.
 
   python3 ccask_send.py --outbox FILE
 
-Отправить готовый ответ сессии из файла outbox/ (его пишет мод ccask-bridge) и удалить
-файл. Первая строка — «✅ название сессии · Готово». Перед отправкой файл переименовывается в
-*.sending, так что мод и демон не отправят его дважды; число ушедших частей пишется в
-него же. Временная ошибка — файл возвращается на место, его дошлёт демон (как и
-*.sending, брошенный упавшим процессом); отказ насовсем — остаётся как *.failed.
+Send and remove a session reply that ccask-bridge wrote to outbox/. The first
+line reads "✅ session title · Done". Renaming the file to *.sending gives one
+sender ownership. The file also tracks how many parts were sent. After a
+temporary error the daemon retries the restored file. It also retries
+abandoned *.sending files. A permanent failure leaves a *.failed file.
 
-Код 0 — всё ушло; иначе короткая причина в stderr и ненулевой код.
-Работает независимо от режима «я отошёл». Токен не печатается.
+Success exits with 0. Failure prints a short error to stderr and exits nonzero.
+Sending is independent of away mode. The bot token stays private.
 """
 
 import argparse
@@ -29,56 +27,58 @@ import sys
 import ccask_common as common
 from telegram_content import format_multipart_reply, safe_title
 
-SENT, FAILED, RETRY = 0, 1, 3    # итог send_outbox, он же код выхода
+SENT, FAILED, RETRY = 0, 1, 3    # send_outbox results and exit codes
 
 
 def give_up(claimed, home, name, token, chat_id):
-    """Отказ насовсем: оставить файл как *.failed и один раз сказать владельцу."""
+    """Keep a permanently failed file as *.failed and notify the owner once."""
     os.rename(claimed, home.with_name(home.name + ".failed"))
     try:
         common.call(token, "sendMessage", {
-            "chat_id": chat_id, "text": f"⚠️ Ответ сессии «{safe_title(name)}» не удалось отправить."}, 20)
+            "chat_id": chat_id, "text": f"⚠️ Could not send the reply from session “{safe_title(name)}”."}, 20)
     except Exception:
-        pass                                # Telegram не принимает и это
+        pass                                # The warning can also fail to send.
     return FAILED
 
 
 def send_outbox(path, token, chat_id):
-    """Отправить файл outbox/ (или брошенный *.sending). SENT; RETRY — временная ошибка,
-    файл на месте; FAILED."""
+    """Send an outbox file or recover an abandoned *.sending file.
+
+    Return SENT on success, RETRY after restoring the file, or FAILED.
+    """
     home = path.with_name(path.name.split(".json")[0] + ".json")
-    # имя каждый раз новое: брошенный *.sending тоже достанется ровно одному
+    # A unique name lets exactly one sender claim an abandoned *.sending file.
     claimed = home.with_name(f"{home.name}.{os.getpid()}.{os.urandom(3).hex()}.sending")
     try:
-        os.utime(path)                      # возраст *.sending считается от захвата
-        os.rename(path, claimed)            # забирает ровно один отправитель
+        os.utime(path)                      # Measure *.sending age from the claim.
+        os.rename(path, claimed)            # Exactly one sender claims the file.
     except FileNotFoundError:
-        print(f"ccask_send: нет файла {path.name} (уже отправлен?)", file=sys.stderr)
+        print(f"ccask_send: {path.name} is missing (already sent?)", file=sys.stderr)
         return FAILED
     msg = common.read_json(claimed, None)
     if not isinstance(msg, dict):
         msg = {}
     key, title = common.one_line(msg.get("key")), common.one_line(msg.get("title"))
     text = common.clean(msg["text"]) if isinstance(msg.get("text"), str) else ""
-    # Уже начатый ответ старого формата продолжает делиться на те же части.
+    # Keep the same chunk boundaries when an older reply is partly sent.
     sent = common.number(msg.get("sent"))
     version = 1 if sent and msg.get("v") != 2 else 2
     msg = {"v": version, "key": key, "title": title, "text": text, "silent": msg.get("silent") is True,
            "reply_to": common.number(msg.get("reply_to")), "sent": sent}
     if not text.strip():
-        print(f"ccask_send: в {home.name} нет текста", file=sys.stderr)
+        print(f"ccask_send: {home.name} contains no text", file=sys.stderr)
         return give_up(claimed, home, title or key, token, chat_id)
 
     if version == 1:
         rendered = f"✅ {title or f'[{key}]'}\n\n{text}"
     else:
-        # Прямые ответы из чата сохраняют нарезку, даже когда длиннее обычного уведомления.
+        # Direct replies can span multiple parts beyond the notification limit.
         rendered = format_multipart_reply(title, text, provider="Claude")
     chunks = common.split_text(rendered)
     if version == 2 and len(chunks) > 1 and not sent:
         common.write_json(claimed, msg)
     for i, chunk in enumerate(chunks):
-        if i < msg["sent"]:                 # ушло в прошлый раз
+        if i < msg["sent"]:                 # Already sent on an earlier attempt.
             continue
         payload = {"chat_id": chat_id, "text": chunk}
         if i == 0 and msg["reply_to"]:
@@ -89,10 +89,10 @@ def send_outbox(path, token, chat_id):
         try:
             res = common.call(token, "sendMessage", payload, 20)
             if not res.get("ok"):
-                raise RuntimeError("Telegram ответил ok=false")
+                raise RuntimeError("Telegram returned ok=false")
         except Exception as e:
-            print(f"ccask_send: {home.name} не отправился ({common.describe_error(e)}); "
-                  f"ушло частей {i} из {len(chunks)}", file=sys.stderr)
+            print(f"ccask_send: Could not send {home.name} ({common.describe_error(e)}). "
+                  f"Sent {i} of {len(chunks)} parts.", file=sys.stderr)
             common.write_json(claimed, dict(msg, sent=i))
             if common.is_permanent(e):
                 return give_up(claimed, home, title or key, token, chat_id)
@@ -101,17 +101,17 @@ def send_outbox(path, token, chat_id):
         try:
             common.record_sent(res["result"]["message_id"], key, title)
         except Exception:
-            pass                            # не страшно: на реплай сработают другие правила
+            pass                            # Replies can still use the other routing rules.
         if i + 1 < len(chunks):
-            common.write_json(claimed, dict(msg, sent=i + 1))   # на случай падения
+            common.write_json(claimed, dict(msg, sent=i + 1))   # Checkpoint for crash recovery.
     claimed.unlink(missing_ok=True)
     return SENT
 
 
 def main(argv=None, stdin=None):
-    parser = argparse.ArgumentParser(description="Отправить текст из stdin в Telegram.")
+    parser = argparse.ArgumentParser(description="Send text from stdin to Telegram.")
     parser.add_argument("--project", default="")
-    parser.add_argument("--outbox", metavar="FILE", help="отправить ответ сессии из файла")
+    parser.add_argument("--outbox", metavar="FILE", help="send a session reply from a file")
     parser.add_argument("--version", action="version", version=common.VERSION)
     args = parser.parse_args(argv)
     if args.outbox:
@@ -125,7 +125,7 @@ def main(argv=None, stdin=None):
 
     text = (stdin or sys.stdin).read()
     if not text.strip():
-        print("ccask_send: пустой текст — нечего отправлять", file=sys.stderr)
+        print("ccask_send: no text to send", file=sys.stderr)
         return 1
     try:
         token, chat_id = common.load_config()
@@ -138,9 +138,8 @@ def main(argv=None, stdin=None):
     except Exception:
         known = []
     if project not in known:
-        print(f"ccask_send: warning: проект {project} сейчас не слушает Telegram — "
-              f"ответ реплаем дойдёт, только если его слушатель запустится в ближайшие "
-              f"15 минут", file=sys.stderr)
+        print(f"ccask_send: project {project} is offline. Replies can reach it if its "
+              f"listener starts within 15 minutes.", file=sys.stderr)
 
     prefix = f"[{project}] "
     chunks = common.split_text(text, common.TG_LIMIT - common.utf16_len(prefix))
@@ -149,16 +148,16 @@ def main(argv=None, stdin=None):
             res = common.call(token, "sendMessage",
                               {"chat_id": chat_id, "text": prefix + chunk}, 20)
             if not res.get("ok"):
-                raise RuntimeError("Telegram ответил ok=false")
+                raise RuntimeError("Telegram returned ok=false")
         except Exception as e:
             reason = str(e) if isinstance(e, RuntimeError) else common.describe_error(e)
-            print(f"ccask_send: не отправилось ({reason}); ушло частей {i} из {len(chunks)}",
+            print(f"ccask_send: Could not send the message ({reason}). Sent {i} of {len(chunks)} parts.",
                   file=sys.stderr)
             return 1
         try:
             common.record_sent(res["result"]["message_id"], project)
         except Exception:
-            pass                        # не страшно: на реплай сработают другие правила
+            pass                        # Replies can still use the other routing rules.
     return 0
 
 

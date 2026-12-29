@@ -1,13 +1,12 @@
-"""Поддельный Telegram Bot API для тестов: подменяет urllib.request.urlopen.
+"""A fake Telegram Bot API that replaces urllib.request.urlopen.
 
-Повторяет то, что важно для дележа бота:
-  * getUpdates с offset подтверждает (удаляет) всё, что раньше offset;
-    offset < 0 оставляет только последние |offset|;
-  * как у настоящего Telegram, новый getUpdates, пришедший, пока идёт другой,
-    обрывает СТАРЫЙ: тот получает HTTP 409, новый работает дальше. Каждый такой
-    случай считается в conflicts.
-Чего фейк НЕ доказывает: реальные тайминги сети, поведение Telegram при
->100 апдейтах, точный текст ошибок, наличие reply_to_message в каждом апдейте.
+It models the behavior relevant to sharing a bot.
+  * getUpdates with an offset confirms (removes) everything before it.
+    A negative offset retains only the last |offset| updates.
+  * As in Telegram, a new getUpdates interrupts the OLD pending request.
+    The old request receives HTTP 409, and each conflict is counted.
+This fake cannot establish real network timing, behavior above 100 updates,
+exact error messages, or whether every update includes reply_to_message.
 """
 
 import io
@@ -39,26 +38,26 @@ def http_error(code):
 class FakeTelegram:
     def __init__(self):
         self.lock = threading.RLock()
-        self.updates = []           # ещё не подтверждённые
+        self.updates = []           # Not yet confirmed
         self.next_id = 1000
         self.next_msg = 1
         self.calls = []             # (method, payload)
-        self.sent = []              # payload'ы sendMessage
+        self.sent = []              # sendMessage payloads
         self.conflicts = 0
-        self.active = None          # текущий незавершённый getUpdates
+        self.active = None          # Current pending getUpdates
         self.terminated = set()
-        self.poll_wait = 0.05       # сколько «висит» long-poll без новостей
-        self.on_send = None         # fn(payload) — сценарий реакции на sendMessage
-        self.fail_confirm = False   # уронить короткий getUpdates(timeout=0) с offset>0
-        self.fail_send_at = None    # номер sendMessage (с 0), на котором упасть
+        self.poll_wait = 0.05       # How long an empty long poll waits
+        self.on_send = None         # fn(payload) simulates a sendMessage response
+        self.fail_confirm = False   # Fail a short getUpdates(timeout=0) with offset>0
+        self.fail_send_at = None    # Zero-based sendMessage index to fail on
         self.send_error = 400
-        self.get_error_always = None  # код HTTP: пока задан, КАЖДЫЙ getUpdates падает с ним
-        self.fail_menu = False      # уронить setMyCommands
-        self.get_errors = []        # очередь ошибок для getUpdates: код HTTP или "net"
+        self.get_error_always = None  # HTTP code returned by EVERY getUpdates while set
+        self.fail_menu = False      # Fail setMyCommands
+        self.get_errors = []        # getUpdates error queue: HTTP code or "net"
         self.pid = os.getpid()
-        self.journal = None         # файл: вызовы из дочернего процесса (fork)
+        self.journal = None         # File recording calls from the forked child
 
-    # --- сценарий ---
+    # --- Scenario ---
     def _push(self, upd):
         with self.lock:
             upd["update_id"] = self.next_id
@@ -95,7 +94,7 @@ class FakeTelegram:
                 "message": {"message_id": message_id, "chat": {"id": chat_id}}}})
 
     def replay(self):
-        """Перенести себе вызовы завершившегося дочернего процесса."""
+        """Collect calls from the completed child process."""
         if not self.journal.exists():
             return
         for line in self.journal.read_text().splitlines():
@@ -117,7 +116,7 @@ class FakeTelegram:
         payload = json.loads(req.data or b"{}")
         with self.lock:
             self.calls.append((method, payload))
-        if os.getpid() != self.pid and self.journal:     # родитель памяти ребёнка не видит
+        if os.getpid() != self.pid and self.journal:     # Parent cannot see the child's memory
             with open(self.journal, "a") as f:
                 f.write(json.dumps([method, payload]) + "\n")
         handler = getattr(self, "api_" + method)
@@ -133,7 +132,7 @@ class FakeTelegram:
                 if err == "net":
                     raise urllib.error.URLError("network down")
                 raise http_error(err)
-            if self.active is not None:          # новый обрывает старый
+            if self.active is not None:          # New poll interrupts the old one
                 self.terminated.add(self.active)
                 self.conflicts += 1
             self.active = me
@@ -149,7 +148,7 @@ class FakeTelegram:
                         self.updates = [u for u in self.updates if u["update_id"] >= offset]
                 empty = not self.updates
             if empty and p.get("timeout", 0) > 0:
-                time.sleep(self.poll_wait)       # «long-poll» без новостей
+                time.sleep(self.poll_wait)       # long poll without updates
             with self.lock:
                 if me in self.terminated:
                     self.terminated.discard(me)
@@ -190,7 +189,7 @@ class FakeTelegram:
 
 
 class TelegramTestCase(unittest.TestCase):
-    """Временный HOME и конфиг, подменённый urlopen. Токен нигде не должен всплыть."""
+    """Temporary HOME and config with urlopen replaced. The token must never appear in output."""
 
     config_extra = {}
 
@@ -216,7 +215,7 @@ class TelegramTestCase(unittest.TestCase):
         real_fork = os.fork
 
         def fork_and_wait():
-            """ccask.py шлёт зеркало из дочернего процесса: дождаться его и забрать вызовы."""
+            """Wait for the child process to mirror the message and collect its calls."""
             pid = real_fork()
             if pid:
                 deadline = time.time() + 30
@@ -224,7 +223,7 @@ class TelegramTestCase(unittest.TestCase):
                     if time.time() > deadline:
                         os.kill(pid, signal.SIGKILL)
                         os.waitpid(pid, 0)
-                        raise AssertionError("дочерний процесс не завершился")
+                        raise AssertionError('child process did not exit')
                     time.sleep(0.01)
                 self.tg.replay()
             return pid
@@ -232,7 +231,7 @@ class TelegramTestCase(unittest.TestCase):
         forking.start()
         self.addCleanup(forking.stop)
         self.addCleanup(self.tmp.cleanup)
-        self.outputs = []           # всё, что напечатано, — проверяется на токен
+        self.outputs = []           # Check all output for the token
 
     def tearDown(self):
         for text in self.outputs:

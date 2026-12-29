@@ -156,7 +156,7 @@ class NativeBridgeTests(unittest.TestCase):
         self.assertEqual(len(acknowledgments), 1)
         sent = acknowledgments[0]
         self.assertEqual((sent["text"], sent["thread_id"], sent["host_id"], sent["chat_id"], sent["state"]),
-                         (f"Принял #{id} · Project 0", "thread-0", "host", OWNER_ID, "sent"))
+                         (f"Received #{id} · Project 0", "thread-0", "host", OWNER_ID, "sent"))
         self.message(5, "Follow up", reply_to_message={"from": {"id": BOT_ID},
                                                      "message_id": sent["telegram_message_id"]})
         self.assertEqual(self.queue.db.execute(
@@ -207,7 +207,7 @@ class NativeBridgeTests(unittest.TestCase):
         self.bridge.flush()
         notification = self.telegram.calls[0][1]
         self.assertEqual(notification["chat_id"], OWNER_ID)
-        self.assertEqual(notification["text"], "Задача в Codex завершена. Результат в чате Codex.")
+        self.assertEqual(notification["text"], "Task completed. See the Codex chat for details.")
         out = self.queue.db.execute("SELECT telegram_message_id FROM outbox").fetchone()
 
         self.queue = Queue(self.state)
@@ -239,7 +239,7 @@ class NativeBridgeTests(unittest.TestCase):
         self.assertTrue(self.queue.notify("thread-1", "local", "turn-1", "completed"))
         self.bridge.flush()
         self.assertEqual(self.telegram.calls[0][1]["text"],
-                         "В Codex нужно ваше решение. Откройте чат Codex, чтобы увидеть вопрос.")
+                         "Open the Codex chat to review the question.")
 
     def test_notification_outbox_failure_rolls_back_dedupe_claim(self):
         self.queue.registry([self.threads[0] | {"host_id": "local"}])

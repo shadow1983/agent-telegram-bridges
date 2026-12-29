@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Режим «я отошёл»: вопросы и сообщения Claude уходят в Telegram.
+"""Send Claude's questions and messages to Telegram in away mode.
 
-Обычно включать ничего не надо: хук сам считает, что ты отошёл, если клавиатуру
-и мышь не трогали auto_away_idle_min минут (config.json, по умолчанию 30).
-Команды ниже — ручное управление поверх автоматики.
+The hook automatically switches to away mode after auto_away_idle_min minutes
+of keyboard and mouse inactivity. The installer sets 5 minutes. The hook uses
+30 minutes if the setting is omitted. These commands provide a manual override.
 
-  ccask_away.py on [минуты]   отошёл прямо сейчас (по умолчанию на 240 минут)
-  ccask_away.py off           снять ручной режим (авто продолжает работать)
-  ccask_away.py status        показать, куда сейчас пойдут вопросы и почему
+  ccask_away.py on [minutes]  Set away mode now (240 minutes by default)
+  ccask_away.py off           Clear the manual override
+  ccask_away.py status        Show where questions go and why
 """
 
 import datetime
@@ -21,11 +21,11 @@ import ccask_common as common
 CONFIG = common.config_path()
 AWAY = common.bridge_home() / ".claude" / "hooks" / ".ccask-away"
 IOREG = "/usr/sbin/ioreg"
-AUTO_IDLE_MIN = 30       # минут простоя по умолчанию (auto_away_idle_min)
+AUTO_IDLE_MIN = 30       # Default idle threshold in minutes (auto_away_idle_min).
 
 
 def active_until():
-    """Epoch, до которого режим действует. None, если выключен или просрочен."""
+    """Return the override's expiration timestamp or None if inactive."""
     try:
         until = float(AWAY.read_text().strip())
     except Exception:
@@ -34,9 +34,9 @@ def active_until():
 
 
 def idle_seconds():
-    """Сколько секунд не трогали клавиатуру и мышь (macOS). None — узнать не удалось.
+    """Return seconds of keyboard and mouse inactivity on macOS, or None if unknown.
 
-    Копия функции из ccask.py: файлы должны работать по отдельности.
+    This matches ccask.py. Each script runs on its own.
     """
     try:
         out = subprocess.run(
@@ -50,7 +50,7 @@ def idle_seconds():
 
 
 def auto_minutes():
-    """(порог авто-режима в минутах или 0, есть ли рабочий конфиг)."""
+    """Return the idle threshold in minutes (0 if disabled) and config readiness."""
     try:
         cfg = common.read_config()
         ready = ":" in cfg.get("bot_token", "") and bool(str(cfg.get("chat_id", "")).strip())
@@ -78,23 +78,24 @@ def status():
     idle_min = None if idle is None else int(idle // 60)
 
     if not ready:
-        print("Сейчас: в терминале — хук не настроен")
+        print("Questions go to the terminal. The hook needs to be configured.")
     elif until:
-        print(f"Сейчас: в Telegram — включено вручную до {hhmm(until)}")
+        print(f"Questions go to Telegram. The manual override lasts until {hhmm(until)}.")
     elif threshold and idle is not None and idle >= threshold * 60:
-        print(f"Сейчас: в Telegram — авто: простой {idle_min} мин ≥ {mins(threshold)} мин")
+        print(f"Questions go to Telegram. Idle time is {idle_min} min (threshold {mins(threshold)} min).")
     else:
-        print("Сейчас: в терминале — за компьютером")
+        print("Questions go to the terminal while you are at the computer.")
 
     if not threshold:
-        print("Авто-режим: выключен (auto_away_idle_min = 0)")
+        print("Automatic away mode is off (auto_away_idle_min = 0).")
     elif idle is None:
-        print(f"Авто-режим: не работает — не удалось узнать время простоя ({IOREG})")
+        print(f"Automatic away mode is unavailable. Could not read idle time from {IOREG}.")
     else:
-        print(f"Авто-режим: после {mins(threshold)} мин простоя; сейчас простой {idle_min} мин")
-    print(f"Ручной режим: до {hhmm(until)}" if until else "Ручной режим: выключен")
+        print(f"Automatic away mode starts after {mins(threshold)} min of inactivity. "
+              f"Idle time is {idle_min} min.")
+    print(f"Manual away mode is on until {hhmm(until)}." if until else "Manual away mode is off.")
     if not ready:
-        print(f"⚠️ Конфиг {CONFIG} не найден или не заполнен — хук ничего не отправляет.")
+        print(f"⚠️ The hook needs a complete configuration at {CONFIG} to send messages.")
 
 
 def main():
@@ -105,15 +106,16 @@ def main():
         until = time.time() + minutes * 60
         AWAY.parent.mkdir(parents=True, exist_ok=True)
         AWAY.write_text(str(until))
-        print(f"Отошёл до {hhmm(until)} — вопросы и сообщения идут в Telegram, вопросы ждут там до часа.")
+        print(f"Away until {hhmm(until)}. Claude's messages and questions go to Telegram. "
+              "Questions wait for a reply until the configured timeout.")
     elif cmd == "off":
         AWAY.unlink(missing_ok=True)
         threshold, _ = auto_minutes()
         if threshold and idle_seconds() is not None:
-            print(f"Ручной режим снят — вопросы в терминале. Авто-режим остаётся: "
-                  f"после {mins(threshold)} мин простоя они снова пойдут в Telegram.")
+            print(f"Manual away mode is off. Questions go to the terminal. "
+                  f"They will go to Telegram after {mins(threshold)} min of inactivity.")
         else:
-            print("Вернулся — вопросы снова в терминале.")
+            print("Questions go to the terminal again.")
     else:
         status()
 

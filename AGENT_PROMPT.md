@@ -1,19 +1,33 @@
-# Готовая инструкция
+# Copyable setup prompt
 
-Скопируйте блок в локального агента на Mac. При желании измените список мостов в первом шаге.
+Copy the entire block into a local agent on your Mac. Change the bridge selection if you wish.
 
 ```text
-Помоги мне установить agent-telegram-bridges на этом Mac.
+Help me install agent-telegram-bridges on this Mac. I select all three bridges, codex,
+claude, and antigravity, but I may choose a subset. If needed, clone the repository from
+https://github.com/shadow1983/agent-telegram-bridges.git over HTTPS. Read README.md and
+check its prerequisites for the selected bridges, including the signed-in macOS session,
+applications, and a stable Python 3.12+ executable. Run install.py check for my selection.
+Stop and explain any unmet requirement or unmanaged installation conflict.
 
-1. Выбраны все три моста — codex, claude, antigravity. Я могу указать один или несколько. Проверь графический сеанс macOS, приложения и стабильный Python 3.12+ с абсолютным путём. Не используй sudo, pip, сервер, gh или SSH. Если репозитория нет, клонируй https://github.com/shadow1983/agent-telegram-bridges.git по HTTPS. Прочитай README.md. Для Codex нужны совместимые локальные базы и bundled CLI, проект в боковой панели и завершённая задача в его чате. Для Claude нужны claude в PATH и поддержка пользовательских плагинов с модулями hooks. Для Antigravity нужны Desktop и sidecar. Если требование не выполнено, объясни и дождись меня.
+Before pairing, explain the privacy and permissions described in the README. Automatic
+notifications can include excerpts and questions from eligible local chats, and incoming
+requests can trigger actions with the selected session's permissions. Never approve
+permissions automatically.
 
-2. Запусти из корня python3 -B install.py check с именами выбранных мостов. Для всех имена можно опустить. Используй найденный стабильный Python, если python3 указывает на другую версию. При отказе из-за существующей установки или несовместимого состояния остановись. Не обходи проверки и не удаляй историю, очереди и конфигурацию.
+Ask me to create a separate new bot for each bridge with /newbot at
+https://t.me/BotFather. I must not press Start before the pairing challenge. Print a
+ready-to-run command for my own local Terminal with cd and the actual quoted absolute
+repository path, followed by && and the actual quoted absolute Python path, -B install.py
+pair, and my selected bridge names. Use no placeholders. I will run it, enter tokens
+privately, and complete the challenge in Telegram using the same account for each bot.
+Do not run pairing or ask for or read tokens, links, IDs, or private configs. Wait for me
+to confirm pairing is complete.
 
-3. До сопряжения объясни мне следующее. После установки в Telegram могут автоматически приходить фрагменты итоговых ответов и вопросы из всех доступных мосту локальных проектов. Входящие сообщения могут запускать действия с правами выбранной сессии. Проверь со мной конфиденциальность и разрешения. Доступ есть у владельца сопряжённого аккаунта. Codex охватывает подходящие чаты боковой панели одного аккаунта без периодического таймера. Claude при /notify off всё ещё отправляет уведомления, когда я отошёл. Автоматически разрешения не подтверждай.
-
-4. Попроси меня создать отдельного нового неиспользованного бота для каждого моста через https://t.me/BotFather командой /newbot. Не нажимать Start до ссылки проверки. Выведи готовую команду для отдельного локального Terminal в форме cd с фактическим путём репозитория, затем && и фактический путь Python с -B install.py pair и выбранными именами. Корректно заключи пути в кавычки, не используй заполнители. Я сам запускаю команду и скрыто ввожу токены. Затем открываю свежие ссылки проверки в личном Telegram с одной учётной записью. ID вводить не нужно. Не запускай сопряжение за меня, не проси и не читай токены, ссылки, ID или конфиги, не помещай секреты в чат, аргументы, файлы или историю. Дождись моего подтверждения завершения.
-
-5. Запусти python3 -B install.py install и python3 -B install.py status для выбранных мостов с тем же Python. Попроси меня переоткрыть сессии Claude и перезапустить Antigravity Desktop, если они выбраны, и самому подтвердить разрешение sidecar при запросе. Status Antigravity показывает конфигурацию, Desktop управляет процессом. Mac должен быть включён, не спать и быть онлайн. У каждого бота один poller. При ошибке 409 остановись, найди дубликат и сохрани очереди.
-
-Объясни ручную проверку. Я сам отправляю боту /help, выбираю чат через /chats или /sessions и спрашиваю «Сколько будет 17 + 25?». Проверь со мной доставку и ответ. Для свободного ответа на Claude AskUserQuestion нужен Reply именно на вопрос или кнопки. Сам сообщения в Telegram не отправляй. Не повторяй запрос с неизвестным результатом до проверки чата. Мосты используют внутренние интерфейсы приложений, обновления могут нарушить совместимость. Конфигурация находится в ~/.config/agent-telegram-bridges, ~/.config/ccask и ~/.gemini/config. При обновлении заменяются управляемые скрипты и копия плагина, plist сервисов создаются установщиком. Для загрузки обновлений выполни stop затем install. Если поддерживается, предложи claude plugin test ccask/mods/ccask-bridge. Покажи команды status и stop для выбранных мостов. Stop Claude daemon не удаляет hooks и плагин, остановка Antigravity требует перезапуска Desktop. Диагностируй безопасно, без секретов и посторонних изменений, сохраняя очереди. Сообщи, что проверено и что осталось проверить вручную.
+Run install and status for the selected bridges with that Python. Ask me to reopen Claude
+sessions and restart Antigravity Desktop when applicable, and approve any sidecar prompt
+myself. Explain the manual smoke test from the README. I will send /help, select a chat,
+and ask “What is 17 + 25?” The expected answer is 42. Do not send Telegram messages for me.
+Show me the stop command and explain the Claude hooks and Antigravity restart limits.
+Report what you checked and what I still need to verify manually.
 ```

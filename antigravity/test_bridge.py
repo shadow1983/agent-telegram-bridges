@@ -129,7 +129,7 @@ class FakeAntigravityClient(AntigravityClient):
             if project_id and pid != project_id:
                 continue
             item = dict(conv)
-            item["project_name"] = names.get(pid, "Без проекта") if pid else "Без проекта"
+            item["project_name"] = names.get(pid, "No project") if pid else "No project"
             items.append(item)
         return items[:max_items]
 
@@ -142,7 +142,7 @@ class FakeAntigravityClient(AntigravityClient):
         _, names, _ = self._scan_projects()
         item = dict(conv)
         pid = item.get("project_id", "")
-        item["project_name"] = names.get(pid, "Без проекта") if pid else "Без проекта"
+        item["project_name"] = names.get(pid, "No project") if pid else "No project"
         return item
 
     def create_conversation(self, project_id, title=None, model=None):
@@ -152,8 +152,8 @@ class FakeAntigravityClient(AntigravityClient):
         conv = {
             "conversation_id": conv_id,
             "project_id": project_id,
-            "project_name": names.get(project_id, "Без проекта"),
-            "title": title or "Чат Antigravity",
+            "project_name": names.get(project_id, "No project"),
+            "title": title or "Antigravity chat",
             "run_state": "RUN_STATE_IDLE",
             "update_time": "2026-12-06T12:00:00Z",
         }
@@ -425,8 +425,8 @@ class ClientTests(unittest.TestCase):
             self.assertEqual([c["conversation_id"] for c in convs], ["c-1", "c-2"])
             self.assertEqual(convs[0]["project_name"], "MainProj")
             self.assertEqual(convs[0]["title"], "First")
-            self.assertEqual(convs[1]["project_name"], "Без проекта")
-            self.assertEqual(convs[1]["title"], "Чат Antigravity")
+            self.assertEqual(convs[1]["project_name"], "No project")
+            self.assertEqual(convs[1]["title"], "Antigravity chat")
             list_reqs = [r for r in requests_seen if r[0].endswith("/ListConversations")]
             self.assertEqual(list_reqs[0][2]["pageSize"], 100)
             self.assertEqual(inspect.signature(AntigravityClient.list_conversations).parameters["max_items"].default, 100)
@@ -441,7 +441,7 @@ class ClientTests(unittest.TestCase):
 
             created = client.create_conversation("p1")
             self.assertEqual(created["conversation_id"], "c-new")
-            self.assertEqual(created["title"], "Чат Antigravity")
+            self.assertEqual(created["title"], "Antigravity chat")
             create_req = [r for r in requests_seen if r[0].endswith("/CreateConversation")][0]
             self.assertNotIn("prompt", create_req[2])
             self.assertEqual(create_req[1].get("x-antigravity-csrf-token"), "csrf-123")
@@ -562,7 +562,7 @@ class TranscriptExtractionTests(unittest.TestCase):
                             "name": "ask_question",
                             "args": {
                                 "questions": [
-                                    {"question": "Выберите вариант?", "options": ["Да", "Нет"]}
+                                    {"question": "Which option do you choose?", "options": ["Yes", "No"]}
                                 ]
                             },
                         }
@@ -573,11 +573,11 @@ class TranscriptExtractionTests(unittest.TestCase):
         status, payload = self.client.extract_turn_reply(conv_id, 9, "Deploy?", "RUN_STATE_RUNNING")
         self.assertEqual(status, "question")
         self.assertEqual(payload["step_index"], 11)
-        self.assertIn("Выберите вариант?", payload["text"])
-        self.assertIn("1) Да", payload["text"])
-        self.assertIn("2) Нет", payload["text"])
+        self.assertIn("Which option do you choose?", payload["text"])
+        self.assertIn("1) Yes", payload["text"])
+        self.assertIn("2) No", payload["text"])
         self.assertIn(
-            "Ответьте на вопрос в Antigravity Desktop — после ответа продолжение придёт сюда.",
+            "Answer the question in Antigravity Desktop. Updates will resume here after you answer.",
             payload["text"],
         )
         self.assertNotIn("Reply", payload["text"])
@@ -616,7 +616,7 @@ class TranscriptExtractionTests(unittest.TestCase):
                 )
                 for status, payload in replies:
                     self.assertEqual(status, "question")
-                    self.assertEqual(payload["text"], "Откройте Antigravity Desktop, чтобы увидеть вопрос и ответить.")
+                    self.assertEqual(payload["text"], "Open Antigravity Desktop to review and answer the question.")
 
     def test_ask_question_with_parallel_generic_step_and_deduplication(self):
         conv_id = "conv-q-parallel"
@@ -833,7 +833,7 @@ class BridgeTests(unittest.TestCase):
 
         self.send_msg(15, f"/help@{BOT_USERNAME.lower()}")
         self.bridge.drain_outbox()
-        self.assertIn("Команды Antigravity-моста", self.telegram.sent[-1]["text"])
+        self.assertIn("Antigravity bridge commands", self.telegram.sent[-1]["text"])
 
         self.send_msg(16, "real prompt")
         pending = self.store.next_pending()
@@ -844,14 +844,14 @@ class BridgeTests(unittest.TestCase):
         self.send_msg(2, "/start")
         self.send_msg(3, "/chat")
         self.bridge.drain_outbox()
-        self.assertIn("Команды Antigravity-моста", self.telegram.sent[0]["text"])
-        self.assertIn("Команды Antigravity-моста", self.telegram.sent[1]["text"])
-        self.assertIn("Чат не выбран", self.telegram.sent[2]["text"])
+        self.assertIn("Antigravity bridge commands", self.telegram.sent[0]["text"])
+        self.assertIn("Antigravity bridge commands", self.telegram.sent[1]["text"])
+        self.assertIn("No chat is selected", self.telegram.sent[2]["text"])
 
         self.send_msg(4, "/chats")
         self.bridge.drain_outbox()
         kb0 = json.loads(self.telegram.sent[-1]["reply_markup"])["inline_keyboard"]
-        self.assertEqual(len(kb0), 10)  # 8 chats + nav + "По проектам"
+        self.assertEqual(len(kb0), 10)  # 8 chats + nav + "Browse projects"
         self.assertTrue(kb0[0][0]["text"].startswith("⏳ AlphaProj · Chat 0"))
         self.assertNotIn("Internal", json.dumps(kb0))
         self.assertEqual(kb0[-2][0]["callback_data"], "p:1")
@@ -860,7 +860,7 @@ class BridgeTests(unittest.TestCase):
         self.send_cb(5, "p:1")
         self.bridge.drain_outbox()
         kb1 = json.loads(self.telegram.sent[-1]["reply_markup"])["inline_keyboard"]
-        self.assertEqual(len(kb1), 4)  # 2 chats + nav + "По проектам"
+        self.assertEqual(len(kb1), 4)  # 2 chats + nav + "Browse projects"
         self.assertEqual(kb1[1][0]["text"], "BetaProj · Chat 9")
 
         self.send_cb(6, "projlist:0")
@@ -874,23 +874,23 @@ class BridgeTests(unittest.TestCase):
         self.bridge.drain_outbox()
         pchat_kb = json.loads(self.telegram.sent[-1]["reply_markup"])["inline_keyboard"]
         self.assertEqual(pchat_kb[0][0]["text"], "Chat 9")
-        self.assertEqual(pchat_kb[-1][0]["text"], "➕ Новый чат")
+        self.assertEqual(pchat_kb[-1][0]["text"], "➕ New chat")
         newchat_cb = pchat_kb[-1][0]["callback_data"]
 
         self.send_cb(8, newchat_cb)
         self.bridge.drain_outbox()
         self.assertEqual(self.store.setting("selected_conversation_id"), "conv-created-1")
-        self.assertIn("Создан и выбран чат", self.telegram.sent[-1]["text"])
+        self.assertIn("Created and selected", self.telegram.sent[-1]["text"])
 
         self.send_msg(9, "/chat")
         self.bridge.drain_outbox()
-        self.assertIn("Состояние: свободна", self.telegram.sent[-1]["text"])
+        self.assertIn("State · idle", self.telegram.sent[-1]["text"])
 
         self.send_msg(10, "first task")
         self.bridge.process_deliveries()
         self.send_msg(11, "/status")
         self.bridge.drain_outbox()
-        self.assertIn("ожидается ответ", self.telegram.sent[-1]["text"])
+        self.assertIn("awaiting reply", self.telegram.sent[-1]["text"])
 
     def test_chat_and_project_menus_hide_unsafe_live_and_cached_names(self):
         private_project = "/Users/fixture/private-project"
@@ -902,9 +902,9 @@ class BridgeTests(unittest.TestCase):
         self.send_msg(1, "/chats")
         self.bridge.drain_outbox()
         chats = json.loads(self.telegram.sent[-1]["reply_markup"])["inline_keyboard"]
-        self.assertEqual(chats[0][0]["text"], "⏳ Проект Antigravity · Чат Antigravity")
-        self.assertEqual(chats[1][0]["text"], "Проект Antigravity · Chat 1")
-        self.assertEqual(chats[2][0]["text"], "Проект Antigravity · Чат Antigravity")
+        self.assertEqual(chats[0][0]["text"], "⏳ Antigravity project · Antigravity chat")
+        self.assertEqual(chats[1][0]["text"], "Antigravity project · Chat 1")
+        self.assertEqual(chats[2][0]["text"], "Antigravity project · Antigravity chat")
         chat_callback = chats[0][0]["callback_data"]
 
         self.send_cb(2, "p:0")
@@ -916,7 +916,7 @@ class BridgeTests(unittest.TestCase):
         self.send_msg(4, "/chat")
         self.bridge.drain_outbox()
         for message in self.telegram.sent[-2:]:
-            self.assertIn("Проект Antigravity · Чат Antigravity", message["text"])
+            self.assertIn("Antigravity project · Antigravity chat", message["text"])
         self.assertEqual(self.store.setting("selected_conversation_id"), "conv-0")
 
         self.client.fail_get = True
@@ -926,29 +926,37 @@ class BridgeTests(unittest.TestCase):
         self.send_msg(8, "/status")
         self.bridge.drain_outbox()
         for message in self.telegram.sent[-3:-1]:
-            self.assertIn("Проект Antigravity · Чат Antigravity", message["text"])
-            self.assertIn("недоступ", message["text"])
-        self.assertIn("в очереди (Чат Antigravity)", self.telegram.sent[-1]["text"])
+            self.assertIn("Antigravity project · Antigravity chat", message["text"])
+            self.assertIn("unavailable", message["text"])
+        self.assertIn("queued (Antigravity chat)", self.telegram.sent[-1]["text"])
 
         self.client.fail_get = False
         self.send_msg(9, "/projects")
         self.bridge.drain_outbox()
         projects = json.loads(self.telegram.sent[-1]["reply_markup"])["inline_keyboard"]
-        self.assertEqual(projects[0][0]["text"], "📁 Проект Antigravity")
+        self.assertEqual(projects[0][0]["text"], "📁 Antigravity project")
         self.assertEqual(projects[1][0]["text"], "📁 BetaProj")
         self.send_cb(10, projects[0][0]["callback_data"])
         self.bridge.drain_outbox()
-        self.assertIn("Проект «Проект Antigravity»", self.telegram.sent[-1]["text"])
+        self.assertIn("the project “Antigravity project”", self.telegram.sent[-1]["text"])
         project_chats = json.loads(self.telegram.sent[-1]["reply_markup"])["inline_keyboard"]
-        self.assertEqual(project_chats[0][0]["text"], "⏳ Чат Antigravity")
+        self.assertEqual(project_chats[0][0]["text"], "⏳ Antigravity chat")
 
         self.send_cb(11, project_chats[-1][0]["callback_data"])
         self.bridge.drain_outbox()
         self.assertEqual(self.client.created_calls[0]["project_id"], "proj-a")
-        self.assertIn("Проект Antigravity · Чат Antigravity", self.telegram.sent[-1]["text"])
+        self.assertIn("Antigravity project · Antigravity chat", self.telegram.sent[-1]["text"])
         for sent in self.telegram.sent:
             self.assertNotIn(private_project, str(sent))
             self.assertNotIn("synthetic-menu-secret", str(sent))
+
+    def test_project_menu_preserves_a_user_supplied_localized_name(self):
+        project_name = "\u041f\u0440\u043e\u0435\u043a\u0442 Antigravity"
+        write_project_json(self.projects_dir, "proj-a", project_name)
+        self.send_msg(1, "/projects")
+        self.bridge.drain_outbox()
+        projects = json.loads(self.telegram.sent[-1]["reply_markup"])["inline_keyboard"]
+        self.assertIn(f"📁 {project_name}", [row[0]["text"] for row in projects])
 
     def test_busy_deferral_then_idle_dispatch_and_transcript_reply(self):
         write_transcript(
@@ -996,10 +1004,10 @@ class BridgeTests(unittest.TestCase):
         question_msgs = [m for m in self.telegram.sent if "Continue?" in m["text"]]
         self.assertEqual(len(question_msgs), 1)
         question = question_msgs[0]["text"]
-        self.assertTrue(question.startswith("❓ AlphaProj · Chat 0 · Нужен ответ\n\n"))
+        self.assertTrue(question.startswith("❓ AlphaProj · Chat 0 · Reply needed\n\n"))
         self.assertIn("1) Yes", question)
         self.assertIn("2) No", question)
-        self.assertIn("Ответьте на вопрос в Antigravity Desktop", question)
+        self.assertIn("Answer the question in Antigravity Desktop", question)
         self.assertEqual(question.count("❓"), 1)
         q_msg_id = 100  # first sent message
 
@@ -1038,7 +1046,7 @@ class BridgeTests(unittest.TestCase):
         replies = [m["text"] for m in self.telegram.sent if m["text"] != question]
         self.assertGreater(len(replies), 1)
         self.assertTrue(all(0 < len(reply.encode("utf-16-le")) // 2 <= REPLY_LIMIT for reply in replies))
-        self.assertEqual("".join(replies), "✅ AlphaProj · Chat 0 · Готово\n\n" + long_reply)
+        self.assertEqual("".join(replies), "✅ AlphaProj · Chat 0 · Done\n\n" + long_reply)
         self.assertTrue(all(message["chat_id"] == OWNER_ID for message in self.telegram.sent))
         self.assertEqual(self.store.in_flight(), [])
 
@@ -1058,7 +1066,7 @@ class BridgeTests(unittest.TestCase):
             reply_to_message={"from": {"id": BOT_ID}, "message_id": 99999},
         )
         self.bridge.drain_outbox()
-        self.assertIn("не найден", self.telegram.sent[-1]["text"])
+        self.assertIn("not found", self.telegram.sent[-1]["text"])
 
     def test_send_error_and_missing_user_input_timeout(self):
         self.store.set_setting("selected_conversation_id", "conv-1")
@@ -1066,7 +1074,7 @@ class BridgeTests(unittest.TestCase):
         self.send_msg(1, "will fail")
         self.assertFalse(self.bridge.process_deliveries())
         self.bridge.drain_outbox()
-        self.assertEqual(self.telegram.sent[-1]["text"], "⚠️ Не удалось отправить запрос #1 в Antigravity.")
+        self.assertEqual(self.telegram.sent[-1]["text"], "⚠️ Could not send request #1 to Antigravity.")
         self.assertIsNone(self.store.next_pending())
 
         self.client.fail_send = None
@@ -1077,7 +1085,7 @@ class BridgeTests(unittest.TestCase):
         self.bridge.poll_replies(now=1031.0)
         self.bridge.drain_outbox()
         self.assertEqual(self.store.in_flight(), [])
-        self.assertIn("Не удалось подтвердить", self.telegram.sent[-1]["text"])
+        self.assertIn("did not confirm", self.telegram.sent[-1]["text"])
 
     def test_outbox_redacts_token(self):
         self.store.enqueue_outbox(OWNER_ID, f"Leak check {FAKE_TOKEN}")
@@ -1140,7 +1148,7 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(set_spy.call_count, 0)
 
     def test_claimed_state_uncertain_timeout_recovery_and_failure(self):
-        self.assertEqual(STATUS_LABELS["claimed"], "отправляется")
+        self.assertEqual(STATUS_LABELS["claimed"], "sending")
         self.store.set_setting("selected_conversation_id", "conv-1")
 
         # Direct mark_delivered from 'new' remains backward compatible
@@ -1169,7 +1177,7 @@ class BridgeTests(unittest.TestCase):
 
         self.send_msg(3, "/status")
         self.bridge.drain_outbox()
-        self.assertIn("отправляется", self.telegram.sent[-1]["text"])
+        self.assertIn("sending", self.telegram.sent[-1]["text"])
 
         # Subcase A: USER_INPUT appears in transcript -> promote 'claimed' -> 'delivered' and extract reply
         write_transcript(
@@ -1209,7 +1217,7 @@ class BridgeTests(unittest.TestCase):
         self.bridge.drain_outbox()
         self.assertEqual(self.store.claimed_rows(), [])
         self.assertEqual(self.store.in_flight(), [])
-        self.assertIn("Не удалось подтвердить отправку", self.telegram.sent[-1]["text"])
+        self.assertIn("did not confirm delivery", self.telegram.sent[-1]["text"])
         row2 = self.store.db.execute("SELECT state, evidence FROM inbox WHERE id=?", (second_id,)).fetchone()
         self.assertEqual(row2["state"], "failed")
         self.assertIn("uncertain_send_unconfirmed", row2["evidence"])
@@ -1332,7 +1340,7 @@ class BridgeTests(unittest.TestCase):
         with mock.patch.object(self.client, "list_projects", side_effect=RuntimeError("boom")):
             self.send_msg(1, "/projects")
         self.bridge.drain_outbox()
-        self.assertIn("Не удалось загрузить список проектов", self.telegram.sent[-1]["text"])
+        self.assertIn("Could not load Antigravity projects", self.telegram.sent[-1]["text"])
 
         # main() catches unexpected non-fatal exception, redacts secrets, sleeps, and exits on TelegramConflict
         loop_dir = self.root / "main_loop_state"
@@ -1733,15 +1741,15 @@ class LifecycleAndProactiveTests(unittest.TestCase):
         self.bridge.drain_outbox()
         self.assertEqual(len(self.telegram.sent), 1)
         sent_text = self.telegram.sent[0]["text"]
-        self.assertTrue(sent_text.startswith("✅ AlphaProj · Active Chat · Готово\n\n"))
+        self.assertTrue(sent_text.startswith("✅ AlphaProj · Active Chat · Done\n\n"))
         self.assertLessEqual(len(sent_text), NOTIFICATION_LIMIT)
         self.assertIn("https://github.com/example/docs", sent_text)
-        self.assertIn("[локальный путь]", sent_text)
+        self.assertIn("[local path]", sent_text)
         self.assertNotIn("private=discard", sent_text)
         self.assertNotIn("/Users/sample", sent_text)
         self.assertNotIn("private draft", sent_text)
         self.assertNotIn("Tail that should be cut off", sent_text)
-        self.assertTrue(sent_text.endswith("…\n\nПодробности в чате Antigravity."))
+        self.assertTrue(sent_text.endswith("…\n\nSee the Antigravity chat for details."))
         self.assertNotIn("fake-csrf", sent_text)
         self.assertNotIn(FAKE_TOKEN, sent_text)
         self.assertEqual(self.store.get_proactive_state("run-1")["last_notified_user_step"], 5)
@@ -1764,7 +1772,7 @@ class LifecycleAndProactiveTests(unittest.TestCase):
         self.client.conversations["root-chat"] = {
             "conversation_id": "root-chat",
             "project_id": "proj-a",
-            "title": "Чат Antigravity",
+            "title": "Antigravity chat",
             "run_state": "RUN_STATE_RUNNING",
         }
         self.client.conversations["child-chat"] = {
@@ -1793,7 +1801,7 @@ class LifecycleAndProactiveTests(unittest.TestCase):
         self.bridge.poll_proactive(now=2.0)
         self.bridge.drain_outbox()
         self.assertEqual(len(self.telegram.sent), 1)
-        self.assertTrue(self.telegram.sent[0]["text"].startswith("❓ AlphaProj · Нужен ответ\n\nTop level?"))
+        self.assertTrue(self.telegram.sent[0]["text"].startswith("❓ AlphaProj · Reply needed\n\nTop level?"))
         self.assertIsNone(self.store.get_proactive_state("child-chat"))
 
     def test_proactive_new_conversations_questions_and_dedup(self):
@@ -1852,7 +1860,7 @@ class LifecycleAndProactiveTests(unittest.TestCase):
         self.bridge.drain_outbox()
         self.assertEqual(len(self.telegram.sent), 1)
         q_text = self.telegram.sent[0]["text"]
-        self.assertTrue(q_text.startswith("❓ AlphaProj · New Running · Нужен ответ\n\nChoose mode?"))
+        self.assertTrue(q_text.startswith("❓ AlphaProj · New Running · Reply needed\n\nChoose mode?"))
         self.assertEqual(q_text.count("❓"), 1)
         self.assertIn("1) Fast", q_text)
         self.assertIn("2) Safe", q_text)
@@ -2089,22 +2097,22 @@ class LifecycleAndProactiveTests(unittest.TestCase):
     def test_notify_command_and_store_guards(self):
         self.send_msg(1, "/notify")
         self.bridge.drain_outbox()
-        self.assertEqual(self.telegram.sent[-1]["text"], "Уведомления о задачах: включены")
+        self.assertEqual(self.telegram.sent[-1]["text"], "Task notifications are on.")
 
         self.send_msg(2, "/notify off")
         self.bridge.drain_outbox()
-        self.assertEqual(self.telegram.sent[-1]["text"], "Уведомления о задачах: выключены")
+        self.assertEqual(self.telegram.sent[-1]["text"], "Task notifications are off.")
         self.assertEqual(self.store.setting("proactive_enabled"), "0")
         self.bridge.poll_proactive(now=10.0)
         self.assertEqual(self.client.list_calls, [])
 
         self.send_msg(3, "/notify")
         self.bridge.drain_outbox()
-        self.assertEqual(self.telegram.sent[-1]["text"], "Уведомления о задачах: выключены")
+        self.assertEqual(self.telegram.sent[-1]["text"], "Task notifications are off.")
 
         self.send_msg(4, "/notify on")
         self.bridge.drain_outbox()
-        self.assertEqual(self.telegram.sent[-1]["text"], "Уведомления о задачах: включены")
+        self.assertEqual(self.telegram.sent[-1]["text"], "Task notifications are on.")
         self.assertEqual(self.store.setting("proactive_enabled"), "1")
         self.assertIsNone(self.bridge._last_proactive_poll)
 
@@ -2454,7 +2462,7 @@ class LifecycleAndProactiveTests(unittest.TestCase):
         parts = [message["text"] for message in self.telegram.sent]
         self.assertGreater(len(parts), 1)
         reply = "".join(parts)
-        self.assertTrue(reply.startswith("✅ AlphaProj · Готово\n\n"))
+        self.assertTrue(reply.startswith("✅ AlphaProj · Done\n\n"))
         self.assertTrue(all(len(part.encode("utf-16-le")) // 2 <= REPLY_LIMIT for part in parts))
         self.assertIn("[redacted]", reply)
         self.assertNotIn("fake-csrf", reply)

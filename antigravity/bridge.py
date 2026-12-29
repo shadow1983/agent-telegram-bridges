@@ -45,30 +45,30 @@ FORWARD_FIELDS = frozenset(
     }
 )
 HELP_TEXT = (
-    "Команды Antigravity-моста:\n"
-    "/chats — выбрать активный чат\n"
-    "/projects — проекты и создание нового чата\n"
-    "/chat — текущий выбранный чат и его состояние\n"
-    "/status — статус последних запросов\n"
-    "/notify [on|off] — уведомления о завершении задач и вопросах\n"
-    "/help — эта справка\n\n"
-    "Обычный текст отправляется в выбранный чат. "
-    "Ответ (Reply) на сообщение бота уходит в исходный чат этого сообщения."
+    "Antigravity bridge commands\n"
+    "/chats — Choose an active chat\n"
+    "/projects — Browse projects and create a chat\n"
+    "/chat — Show the selected chat and its state\n"
+    "/status — Show the status of recent requests\n"
+    "/notify [on|off] — Manage notifications for completed tasks and questions\n"
+    "/help — Show this help\n\n"
+    "Plain text goes to the selected chat. "
+    "Replies to bot messages go to the chat that each message came from."
 )
 BOT_COMMANDS = [
-    {"command": "chats", "description": "Выбрать чат Antigravity"},
-    {"command": "projects", "description": "Проекты и новый чат"},
-    {"command": "chat", "description": "Текущий чат"},
-    {"command": "status", "description": "Статус запросов"},
-    {"command": "notify", "description": "Уведомления о задачах"},
-    {"command": "help", "description": "Помощь"},
+    {"command": "chats", "description": "Choose an Antigravity chat"},
+    {"command": "projects", "description": "Browse projects and create a chat"},
+    {"command": "chat", "description": "Current chat"},
+    {"command": "status", "description": "Request status"},
+    {"command": "notify", "description": "Task notifications"},
+    {"command": "help", "description": "Help"},
 ]
 STATUS_LABELS = {
-    "new": "в очереди",
-    "claimed": "отправляется",
-    "delivered": "ожидается ответ",
-    "answered": "ответ отправлен",
-    "failed": "ошибка отправки",
+    "new": "queued",
+    "claimed": "sending",
+    "delivered": "awaiting reply",
+    "answered": "reply sent",
+    "failed": "delivery failed",
 }
 
 
@@ -294,9 +294,9 @@ class Bridge:
         return fallback if display == DEFAULT_TITLE else display
 
     def _chat_label(self, conversation):
-        fallback = "Проект Antigravity" if conversation.get("project_id") else "Без проекта"
+        fallback = "Antigravity project" if conversation.get("project_id") else "No project"
         project = self._display_name(conversation.get("project_name"), fallback)
-        title = self._display_name(conversation.get("title"), "Чат Antigravity")
+        title = self._display_name(conversation.get("title"), "Antigravity chat")
         return f"{project} · {title}"
 
     def _notification_title(self, conversation):
@@ -304,7 +304,7 @@ class Bridge:
         for key in ("project_name", "title"):
             display = self._display_name(conversation.get(key), DEFAULT_TITLE)
             if display == DEFAULT_TITLE or display.casefold() in {
-                "без проекта", "antigravity", "chat antigravity", "antigravity chat", "чат antigravity",
+                "no project", "antigravity", "chat antigravity", "antigravity chat",
             }:
                 continue
             if not names or display.casefold() != names[0].casefold():
@@ -395,10 +395,10 @@ class Bridge:
 
     def _run_state_label(self, run_state):
         if run_state == "RUN_STATE_IDLE":
-            return "свободна"
+            return "idle"
         if run_state:
-            return "работает"
-        return "недоступна"
+            return "busy"
+        return "unavailable"
 
     def _paginate(self, items, page):
         total = len(items)
@@ -415,15 +415,15 @@ class Bridge:
         except AntigravityError:
             self.store.enqueue_outbox(
                 OWNER_ID,
-                "⚠️ Antigravity Desktop недоступен. Попробуйте /chats позже.",
+                "⚠️ Antigravity Desktop is unavailable. Try /chats again later.",
             )
             return
 
         if not conversations:
             self.store.enqueue_outbox(
                 OWNER_ID,
-                "Активных чатов Antigravity нет.",
-                markup={"inline_keyboard": [[{"text": "📁 По проектам", "callback_data": "projlist:0"}]]},
+                "There are no active Antigravity chats.",
+                markup={"inline_keyboard": [[{"text": "📁 Browse projects", "callback_data": "projlist:0"}]]},
             )
             return
 
@@ -455,11 +455,11 @@ class Bridge:
             nav.append({"text": "→", "callback_data": f"p:{clamped + 1}"})
         if nav:
             buttons.append(nav)
-        buttons.append([{"text": "📁 По проектам", "callback_data": "projlist:0"}])
+        buttons.append([{"text": "📁 Browse projects", "callback_data": "projlist:0"}])
 
         self.store.enqueue_outbox(
             OWNER_ID,
-            "Выберите чат Antigravity:",
+            "Choose an Antigravity chat",
             markup={"inline_keyboard": buttons},
         )
 
@@ -469,8 +469,8 @@ class Bridge:
             if not projects:
                 self.store.enqueue_outbox(
                     OWNER_ID,
-                    "Проекты Antigravity не найдены.",
-                    markup={"inline_keyboard": [[{"text": "⬅️ Все чаты", "callback_data": "p:0"}]]},
+                    "No Antigravity projects were found.",
+                    markup={"inline_keyboard": [[{"text": "⬅️ All chats", "callback_data": "p:0"}]]},
                 )
                 return
 
@@ -483,14 +483,14 @@ class Bridge:
             print(f"Failed to list projects: {self._redact(str(err))}", file=sys.stderr)
             self.store.enqueue_outbox(
                 OWNER_ID,
-                "⚠️ Не удалось загрузить список проектов Antigravity. Попробуйте /projects позже.",
+                "⚠️ Could not load Antigravity projects. Try /projects again later.",
             )
             return
 
         slice_items, clamped, total = self._paginate(routes, page)
         buttons = []
         for proj, proj_route in slice_items:
-            name = self._display_name(proj["name"], "Проект Antigravity")
+            name = self._display_name(proj["name"], "Antigravity project")
             label = f"📁 {name}"[:60]
             buttons.append([{"text": label, "callback_data": f"proj:{proj_route}:0"}])
 
@@ -501,18 +501,18 @@ class Bridge:
             nav.append({"text": "→", "callback_data": f"projlist:{clamped + 1}"})
         if nav:
             buttons.append(nav)
-        buttons.append([{"text": "⬅️ Все чаты", "callback_data": "p:0"}])
+        buttons.append([{"text": "⬅️ All chats", "callback_data": "p:0"}])
 
         self.store.enqueue_outbox(
             OWNER_ID,
-            "Выберите проект Antigravity:",
+            "Choose an Antigravity project",
             markup={"inline_keyboard": buttons},
         )
 
     def _show_project_chats(self, project_route, page=0, force_refresh=False):
         proj = self.store.get_project_by_route(project_route)
         if proj is None:
-            self.store.enqueue_outbox(OWNER_ID, "Проект недоступен. Откройте /projects.")
+            self.store.enqueue_outbox(OWNER_ID, "This project is unavailable. Try /projects.")
             return
 
         try:
@@ -523,7 +523,7 @@ class Bridge:
         except AntigravityError:
             self.store.enqueue_outbox(
                 OWNER_ID,
-                "⚠️ Antigravity Desktop недоступен. Попробуйте /projects позже.",
+                "⚠️ Antigravity Desktop is unavailable. Try /projects again later.",
             )
             return
 
@@ -545,7 +545,7 @@ class Bridge:
         buttons = []
         for conv, route in slice_items:
             prefix = "⏳ " if conv.get("run_state") == "RUN_STATE_RUNNING" else ""
-            title = self._display_name(conv["title"], "Чат Antigravity")
+            title = self._display_name(conv["title"], "Antigravity chat")
             label = f"{prefix}{title}"[:60]
             buttons.append([{"text": label, "callback_data": f"c:{route}"}])
 
@@ -558,28 +558,29 @@ class Bridge:
             buttons.append(nav)
         buttons.append(
             [
-                {"text": "➕ Новый чат", "callback_data": f"newchat:{project_route}"},
-                {"text": "⬅️ Все чаты", "callback_data": "p:0"},
+                {"text": "➕ New chat", "callback_data": f"newchat:{project_route}"},
+                {"text": "⬅️ All chats", "callback_data": "p:0"},
             ]
         )
 
-        name = self._display_name(proj["name"], "Проект Antigravity")
-        header = f"Проект «{name}» — выберите чат:" if slice_items else f"В проекте «{name}» нет активных чатов."
+        name = self._display_name(proj["name"], "Antigravity project")
+        header = (f"Choose a chat in the project “{name}”." if slice_items
+                  else f"There are no active chats in the project “{name}”.")
         self.store.enqueue_outbox(OWNER_ID, header, markup={"inline_keyboard": buttons})
 
     def _create_new_chat(self, project_route):
         proj = self.store.get_project_by_route(project_route)
         if proj is None:
-            self.store.enqueue_outbox(OWNER_ID, "Проект недоступен. Откройте /projects.")
+            self.store.enqueue_outbox(OWNER_ID, "This project is unavailable. Try /projects.")
             return
         try:
             conv = self.client.create_conversation(proj["project_id"])
         except AntigravityError as err:
             self._record_ls_error(err)
-            name = self._display_name(proj["name"], "Проект Antigravity")
+            name = self._display_name(proj["name"], "Antigravity project")
             self.store.enqueue_outbox(
                 OWNER_ID,
-                f"⚠️ Не удалось создать новый чат в проекте «{name}».",
+                f"⚠️ Could not create a chat in the project “{name}”.",
             )
             return
         self._record_ls_success()
@@ -594,7 +595,7 @@ class Bridge:
             self.store.set_setting("selected_conversation_id", conv["conversation_id"])
             self.store.enqueue_outbox(
                 OWNER_ID,
-                f"✅ Создан и выбран чат: {self._chat_label(conv)}",
+                f"✅ Created and selected {self._chat_label(conv)}",
                 conversation_id=conv["conversation_id"],
             )
         self._invalidate_conversation_cache()
@@ -602,7 +603,7 @@ class Bridge:
     def _select_chat(self, route):
         meta = self.store.get_conversation_by_route(route)
         if meta is None:
-            self.store.enqueue_outbox(OWNER_ID, "Чат недоступен. Откройте /chats.")
+            self.store.enqueue_outbox(OWNER_ID, "This chat is unavailable. Try /chats.")
             return
 
         conv_id = meta["conversation_id"]
@@ -611,13 +612,13 @@ class Bridge:
         except AntigravityError as err:
             self._record_ls_error(err)
             if err.not_found:
-                self.store.enqueue_outbox(OWNER_ID, "Чат больше не найден. Откройте /chats.")
+                self.store.enqueue_outbox(OWNER_ID, "This chat could no longer be found. Try /chats.")
                 return
             self.store.set_setting("selected_conversation_id", conv_id)
             label = self._chat_label(meta)
             self.store.enqueue_outbox(
                 OWNER_ID,
-                f"✅ Выбран чат: {label} (состояние временно недоступно)",
+                f"✅ Selected {label} (state temporarily unavailable)",
                 conversation_id=conv_id,
             )
             return
@@ -634,7 +635,7 @@ class Bridge:
             state_label = self._run_state_label(conv.get("run_state", ""))
             self.store.enqueue_outbox(
                 OWNER_ID,
-                f"✅ Выбран чат: {self._chat_label(conv)} ({state_label})",
+                f"✅ Selected {self._chat_label(conv)} ({state_label})",
                 conversation_id=conv["conversation_id"],
             )
 
@@ -643,7 +644,7 @@ class Bridge:
         if not conv_id:
             self.store.enqueue_outbox(
                 OWNER_ID,
-                "Чат не выбран. Выберите его через /chats или /projects.",
+                "No chat is selected. Use /chats or /projects to choose one.",
             )
             return
 
@@ -654,7 +655,7 @@ class Bridge:
             self._record_ls_error(err)
             self.store.enqueue_outbox(
                 OWNER_ID,
-                f"Текущий чат: {self._chat_label(meta)}\nСостояние: недоступна",
+                f"Current chat · {self._chat_label(meta)}\nState · unavailable",
                 conversation_id=conv_id,
             )
             return
@@ -669,21 +670,21 @@ class Bridge:
         state_label = self._run_state_label(conv.get("run_state", ""))
         self.store.enqueue_outbox(
             OWNER_ID,
-            f"Текущий чат: {self._chat_label(conv)}\nСостояние: {state_label}",
+            f"Current chat · {self._chat_label(conv)}\nState · {state_label}",
             conversation_id=conv_id,
         )
 
     def _show_status(self):
         rows = self.store.recent_status(OWNER_ID, limit=8)
         if not rows:
-            self.store.enqueue_outbox(OWNER_ID, "Очередь запросов пуста.")
+            self.store.enqueue_outbox(OWNER_ID, "The request queue is empty.")
             return
         lines = []
         for row in rows:
             label = STATUS_LABELS.get(row["state"], row["state"])
             meta = self.store.get_conversation_meta(row["conversation_id"])
             if meta and meta.get("title"):
-                title = self._display_name(meta["title"], "Чат Antigravity")
+                title = self._display_name(meta["title"], "Antigravity chat")
                 lines.append(f"#{row['id']} — {label} ({title[:40]})")
             else:
                 lines.append(f"#{row['id']} — {label}")
@@ -771,7 +772,7 @@ class Bridge:
             if not target_conv_id:
                 self.store.enqueue_outbox(
                     OWNER_ID,
-                    "Исходный чат этого сообщения не найден. Выберите чат через /chats или /projects.",
+                    "The original chat for this message was not found. Use /chats or /projects to choose a chat.",
                 )
                 return None
         else:
@@ -779,7 +780,7 @@ class Bridge:
             if not target_conv_id:
                 self.store.enqueue_outbox(
                     OWNER_ID,
-                    "Выберите чат через /chats или /projects.",
+                    "Use /chats or /projects to choose a chat.",
                 )
                 return None
 
@@ -790,22 +791,22 @@ class Bridge:
         value = arg.strip().lower() if isinstance(arg, str) else ""
         if not value:
             enabled = self.store.setting("proactive_enabled", "1") == "1"
-            status = "включены" if enabled else "выключены"
-            self.store.enqueue_outbox(OWNER_ID, f"Уведомления о задачах: {status}")
+            status = "on" if enabled else "off"
+            self.store.enqueue_outbox(OWNER_ID, f"Task notifications are {status}.")
         elif value == "on":
             self.store.set_setting("proactive_enabled", "1")
             self._last_proactive_poll = None
-            self.store.enqueue_outbox(OWNER_ID, "Уведомления о задачах: включены")
+            self.store.enqueue_outbox(OWNER_ID, "Task notifications are on.")
         elif value == "off":
             self.store.set_setting("proactive_enabled", "0")
             self._has_running_conversations = False
             self._proactive_idle_since.clear()
             self._proactive_idle_signatures.clear()
-            self.store.enqueue_outbox(OWNER_ID, "Уведомления о задачах: выключены")
+            self.store.enqueue_outbox(OWNER_ID, "Task notifications are off.")
         else:
             self.store.enqueue_outbox(
                 OWNER_ID,
-                "Использование: /notify, /notify on или /notify off",
+                "Use /notify, /notify on, or /notify off.",
             )
 
     def _handle_command(self, cmd, arg):
@@ -876,7 +877,7 @@ class Bridge:
                 self.store.mark_failed(row["id"], {"error": "conversation_not_found"})
                 self.store.enqueue_outbox(
                     row["chat_id"],
-                    f"⚠️ Запрос #{row['id']} не отправлен: чат не найден в Antigravity.",
+                    f"⚠️ Could not send request #{row['id']}. The chat was not found in Antigravity.",
                     conversation_id=conv_id,
                     inbox_id=row["id"],
                 )
@@ -910,7 +911,7 @@ class Bridge:
             self.store.mark_failed(row["id"], {"error": "send_failed"})
             self.store.enqueue_outbox(
                 row["chat_id"],
-                f"⚠️ Не удалось отправить запрос #{row['id']} в Antigravity.",
+                f"⚠️ Could not send request #{row['id']} to Antigravity.",
                 conversation_id=conv_id,
                 inbox_id=row["id"],
             )
@@ -941,7 +942,7 @@ class Bridge:
                     self.store.mark_failed(inbox_id, {"error": "conversation_not_found"})
                     self.store.enqueue_outbox(
                         row["chat_id"],
-                        f"⚠️ Чат для запроса #{inbox_id} не найден в Antigravity.",
+                        f"⚠️ The chat for request #{inbox_id} was not found in Antigravity.",
                         conversation_id=conv_id,
                         inbox_id=inbox_id,
                     )
@@ -980,7 +981,7 @@ class Bridge:
                             )
                             self.store.enqueue_outbox(
                                 row["chat_id"],
-                                f"⚠️ Не удалось подтвердить отправку запроса #{inbox_id} в журнале Antigravity.",
+                                f"⚠️ The Antigravity transcript did not confirm delivery of request #{inbox_id}.",
                                 conversation_id=conv_id,
                                 inbox_id=inbox_id,
                             )
@@ -1045,7 +1046,7 @@ class Bridge:
                     self.store.enqueue_outbox(
                         row["chat_id"],
                         format_reply(self._notification_title(conv),
-                                     "Сессия завершила шаг без текстового ответа.",
+                                     "The session finished the step without a text reply.",
                                      provider="Antigravity"),
                         conversation_id=conv_id,
                         inbox_id=inbox_id,
@@ -1067,7 +1068,7 @@ class Bridge:
                         )
                         self.store.enqueue_outbox(
                             row["chat_id"],
-                            f"⚠️ Не удалось подтвердить запуск запроса #{inbox_id} в журнале Antigravity.",
+                            f"⚠️ The Antigravity transcript did not confirm the start of request #{inbox_id}.",
                             conversation_id=conv_id,
                             inbox_id=inbox_id,
                         )

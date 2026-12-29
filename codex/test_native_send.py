@@ -135,7 +135,7 @@ class NativeSendTests(unittest.IsolatedAsyncioTestCase):
                          native_send.TEMPORARY)
         notifications = self.queue.db.execute("SELECT text FROM outbox WHERE inbox_id=?", (self.id,)).fetchall()
         self.assertEqual(len(notifications), 1)
-        self.assertIn("в очереди", notifications[0]["text"])
+        self.assertIn("is queued", notifications[0]["text"])
 
     async def test_existing_writer_queues_once_without_starting_a_turn(self):
         self.server.active_writer = True
@@ -248,15 +248,15 @@ class NativeSendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.queue.db.execute("SELECT state FROM inbox WHERE id=?", (self.id,)).fetchone()[0],
                          "answered")
         text = self.queue.db.execute("SELECT text FROM outbox WHERE inbox_id=?", (self.id,)).fetchone()[0]
-        self.assertIn("Действие не выполнено.", text)
-        self.assertIn("Повторите нужный шаг", text)
+        self.assertIn("The action was not performed.", text)
+        self.assertIn("Repeat the step", text)
 
     async def test_native_tool_input_stops_and_redirects_to_codex(self):
         self.server.decision = "item/tool/requestUserInput"
         self.assertEqual(await native_send.start_one(self.queue, self.path, self.root, self.id), 0)
         text = self.queue.db.execute("SELECT text FROM outbox WHERE inbox_id=?", (self.id,)).fetchone()[0]
-        self.assertIn("понадобился ввод в приложении", text)
-        self.assertNotIn("подтверждения", text)
+        self.assertIn("needed input in the app", text)
+        self.assertNotIn("approval", text)
 
     def test_activation_stales_prior_pending_and_cannot_reset(self):
         activation = json.loads(self.queue.setting(ACTIVATION_KEY))

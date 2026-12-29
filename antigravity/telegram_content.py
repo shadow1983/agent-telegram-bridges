@@ -4,30 +4,36 @@ import re
 import unicodedata
 from urllib.parse import unquote, urlsplit
 
-DEFAULT_TITLE = "Чат Codex"
+DEFAULT_TITLE = "Codex chat"
 NOTIFICATION_LIMIT = 1500
 REPLY_LIMIT = 3500
 INPUT_LIMIT = 32768
-OPEN_CODEX = "Подробности в чате Codex."
+OPEN_CODEX = "See the Codex chat for details."
 PROVIDERS = {"Codex", "Claude", "Antigravity"}
 
 NOTIFICATION_TEXT = {
-    "completed": "Задача в Codex завершена. Результат в чате Codex.",
-    "decision": "В Codex нужно ваше решение. Откройте чат Codex, чтобы увидеть вопрос.",
+    "completed": "Task completed. See the Codex chat for details.",
+    "decision": "Open the Codex chat to review the question.",
 }
 NOTIFICATION_HEADER = {
-    "completed": ("✅", "Готово"),
-    "decision": ("❓", "Нужен ответ"),
+    "completed": ("✅", "Done"),
+    "decision": ("❓", "Reply needed"),
 }
 GENERIC_TITLES = {
     "codex", "codex chat", "chat codex", "new chat", "untitled", "untitled chat",
-    "чат codex", "новый чат", "без названия",
+    # Localized defaults are recognized in input from existing chats.
+    "\u0447\u0430\u0442 codex",
+    "\u043d\u043e\u0432\u044b\u0439 \u0447\u0430\u0442",
+    "\u0431\u0435\u0437 \u043d\u0430\u0437\u0432\u0430\u043d\u0438\u044f",
 }
 
 SECRET = re.compile(
     r"\b(?:bearer|basic)\s+[\w+/=.-]{8,}"
     r"|\b(?:[\w.-]*(?:token|passwd|password|secret|api[_ -]?key|private[_ -]?key|credential)[\w.-]*"
-    r"|пароль|токен|секрет|ключ доступа|authorization|cookie|session[_ -]?id)"
+    r"|\u043f\u0430\u0440\u043e\u043b\u044c|\u0442\u043e\u043a\u0435\u043d"
+    r"|\u0441\u0435\u043a\u0440\u0435\u0442"
+    r"|\u043a\u043b\u044e\u0447 \u0434\u043e\u0441\u0442\u0443\u043f\u0430|authorization|cookie"
+    r"|session[_ -]?id)"
     r"[\"']?\s*(?:[:=]|\bis\b)\s*[^\s,;]+"
     r"|\b(?:gh[pousr]_|github_pat_|xox[baprs]-|sk[-_]|AIza|AKIA|ASIA|hf_|ya29\.|npm_)"
     r"[\w.-]{8,}"
@@ -38,7 +44,8 @@ SECRET = re.compile(
 )
 SECRET_WORD = re.compile(
     r"\b(?:password|passwd|credentials?|passphrase|api[_ -]?keys?|private[_ -]?keys?|"
-    r"bearer|access[_ -]?token|парол\w*|токен\w*|секрет\w*)\b",
+    r"bearer|access[_ -]?token|\u043f\u0430\u0440\u043e\u043b\w*|\u0442\u043e\u043a\u0435\u043d\w*"
+    r"|\u0441\u0435\u043a\u0440\u0435\u0442\w*)\b",
     re.IGNORECASE,
 )
 SECRET_BLOCK = re.compile(
@@ -82,8 +89,16 @@ PRIVATE_HOST = re.compile(
 )
 PROMPT_START = re.compile(
     r"^(?:please|can you|could you|would you|i need you|i want you|you are|"
-    r"пожалуйста|можешь(?: ли)?|может(?:е)? ли|проверь|проверьте|сделай|сделайте|"
-    r"найди|найдите|используй|исправь|расскажи|напиши|добавь|открой|мне нужно)\b",
+    r"\u043f\u043e\u0436\u0430\u043b\u0443\u0439\u0441\u0442\u0430"
+    r"|\u043c\u043e\u0436\u0435\u0448\u044c(?: \u043b\u0438)?"
+    r"|\u043c\u043e\u0436\u0435\u0442(?:\u0435)? \u043b\u0438|\u043f\u0440\u043e\u0432\u0435\u0440\u044c"
+    r"|\u043f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435|\u0441\u0434\u0435\u043b\u0430\u0439"
+    r"|\u0441\u0434\u0435\u043b\u0430\u0439\u0442\u0435|"
+    r"\u043d\u0430\u0439\u0434\u0438|\u043d\u0430\u0439\u0434\u0438\u0442\u0435"
+    r"|\u0438\u0441\u043f\u043e\u043b\u044c\u0437\u0443\u0439|\u0438\u0441\u043f\u0440\u0430\u0432\u044c"
+    r"|\u0440\u0430\u0441\u0441\u043a\u0430\u0436\u0438|\u043d\u0430\u043f\u0438\u0448\u0438"
+    r"|\u0434\u043e\u0431\u0430\u0432\u044c|\u043e\u0442\u043a\u0440\u043e\u0439"
+    r"|\u043c\u043d\u0435 \u043d\u0443\u0436\u043d\u043e)\b",
     re.IGNORECASE,
 )
 
@@ -215,13 +230,13 @@ def _body(text, *, question=False, input_limit=INPUT_LIMIT):
             return (public or label or "") + suffix
 
         # A rendered link can separate a sensitive label from its value with a URL.
-        label_text = LINK.sub(lambda match: match[1] or "[ссылка]", stripped)
+        label_text = LINK.sub(lambda match: match[1] or "[link]", stripped)
         label_text = label_text.replace("`", "").replace("*", "").replace("__", "")
         if _sensitive(label_text):
             omitted = True
             continue
         stripped = LINK.sub(clean_link, stripped)
-        stripped, paths = LOCAL_PATH.subn("[локальный путь]", stripped)
+        stripped, paths = LOCAL_PATH.subn("[local path]", stripped)
         omitted |= bool(paths)
         stripped = re.sub(r"^#{1,6}\s+", "", stripped)
         stripped = re.sub(r"(?<!\S)(?:\*\*([^*]+)\*\*|__([^_]+)__(?=\W|$))",
@@ -236,7 +251,7 @@ def _body(text, *, question=False, input_limit=INPUT_LIMIT):
         if stripped or (lines and lines[-1]):
             lines.append(stripped)
     body = "\n".join(lines).strip()
-    return (body if any(char.isalnum() for char in body.replace("[локальный путь]", "")) else ""), omitted
+    return (body if any(char.isalnum() for char in body.replace("[local path]", "")) else ""), omitted
 
 
 def _format(title, event_type, text, limit, provider, *, input_limit=INPUT_LIMIT):
@@ -245,7 +260,7 @@ def _format(title, event_type, text, limit, provider, *, input_limit=INPUT_LIMIT
     icon, status = NOTIFICATION_HEADER[event_type]
     display = safe_title(title)
     if display == DEFAULT_TITLE:
-        display = f"Чат {provider}"
+        display = f"{provider} chat"
     header = f"{icon} {display} · {status}\n\n"
     fallback = header + NOTIFICATION_TEXT[event_type].replace("Codex", provider)
     body, omitted = _body(text, question=event_type == "decision", input_limit=input_limit)

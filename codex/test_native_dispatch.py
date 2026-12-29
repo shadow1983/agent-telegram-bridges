@@ -7,7 +7,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from native_dispatch import claim, close_uncertain, list_requests, main, record_receipt, resolve_local, warn_uncertain
+from native_dispatch import (
+    _LEGACY_PROMPT, _LEGACY_QUESTION_HEADING, claim, close_uncertain, list_requests, main,
+    record_receipt, resolve_local, warn_uncertain,
+)
 from native_queue import Queue
 from test_support import OWNER_ID, pair_test_bot
 
@@ -16,6 +19,7 @@ SCOPE = {THREAD: "Project"}
 ROUTE = {"thread_id": THREAD, "host_id": "local"}
 BASELINE = {"latest_turn_id": "baseline", "latest_item_ids": ["previous"],
             "source_thread_id": "router-thread"}
+LEGACY_MARKER = "TG-CODEX-" + "a" * 32
 
 
 class NativeDispatchTests(unittest.TestCase):
@@ -83,6 +87,9 @@ class NativeDispatchTests(unittest.TestCase):
     def claim(self):
         return claim(self.queue, SCOPE, **self.route, baseline=BASELINE)["prompt"]
 
+    def legacy_prompt(self):
+        return _LEGACY_PROMPT.format(heading=_LEGACY_QUESTION_HEADING, marker=LEGACY_MARKER, body=self.body)
+
     def resolve(self, scope=SCOPE):
         with contextlib.closing(sqlite3.connect(self.history_path.as_uri() + "?mode=ro", uri=True)) as reader:
             reader.row_factory = sqlite3.Row
@@ -112,16 +119,65 @@ class NativeDispatchTests(unittest.TestCase):
         prompt = self.claim()
         self.turn()
         self.delivery(prompt)
-        self.item("new-turn", "final", 12, "agentMessage", phase="final_answer", text="Проверка прошла.")
+        self.item("new-turn", "final", 12, "agentMessage", phase="final_answer", text="The check passed.")
         self.assertEqual(self.resolve(), {"matched": 1, "answered": 1})
         self.assertEqual(self.resolve(), {"matched": 0, "answered": 0})
         self.assertEqual(self.state(), "answered")
         self.assertEqual(len(self.output()), 1)
         out = self.output()[0]
-        self.assertIn("Проверка прошла.", out["text"])
+        self.assertIn("The check passed.", out["text"])
         self.assertNotIn("TG-CODEX", out["text"])
         self.assertEqual((out["thread_id"], out["host_id"], out["chat_id"], out["inbox_id"]),
                          (THREAD, "local", OWNER_ID, self.id))
+
+    def test_old_desktop_claim_recovers_only_from_exact_original_delivery(self):
+        self.assertIsNotNone(self.queue.claim(self.id, {
+            "version": 1, "marker": LEGACY_MARKER, "baseline": BASELINE, "transport": "codex_app",
+        }))
+        next_id = self.inbox("Next request")
+        self.turn()
+        self.delivery(self.legacy_prompt() + "Changed body")
+        self.item("new-turn", "final", 12, "agentMessage", phase="final_answer", text="Original reply.")
+        self.assertEqual(self.resolve(), {"matched": 0, "answered": 0})
+        self.assertIsNone(self.queue.next_pending())
+        with self.history:
+            self.history.execute("DELETE FROM thread_items WHERE item_id='inbound'")
+        self.delivery(self.legacy_prompt())
+        self.assertEqual(self.resolve(), {"matched": 1, "answered": 1})
+        self.assertEqual(self.resolve(), {"matched": 0, "answered": 0})
+        self.assertEqual(self.queue.next_pending()["id"], next_id)
+        self.assertEqual([row["text"] for row in self.output()], ["✅ Project · Done\n\nOriginal reply."])
+
+    def test_old_app_server_receipt_recovers_clarification_once(self):
+        self.assertIsNotNone(self.queue.claim(self.id, {
+            "version": 1, "marker": LEGACY_MARKER, "baseline": BASELINE | {"source_thread_id": None},
+            "transport": "app_server",
+        }))
+        self.assertTrue(record_receipt(self.queue, SCOPE, **self.route,
+                                      receipt={"threadId": THREAD, "turnId": "new-turn"}))
+        self.assertEqual(self.state(), "delivered")
+        self.turn(user="native-user")
+        self.item("new-turn", "native-user", 11, "userMessage",
+                  content=[{"type": "text", "text": self.legacy_prompt()}])
+        self.item("new-turn", "final", 12, "agentMessage", phase="final_answer",
+                  text=f"{_LEGACY_QUESTION_HEADING}\nWhich option should I use?")
+        self.assertEqual(self.resolve(), {"matched": 1, "answered": 1})
+        self.assertEqual(self.resolve(), {"matched": 0, "answered": 0})
+        self.assertEqual(self.state(), "answered")
+        self.assertEqual([row["text"] for row in self.output()],
+                         ["❓ Project · Reply needed\n\nWhich option should I use?"])
+
+    def test_new_english_claim_never_accepts_old_prompt_for_same_marker(self):
+        with patch("native_dispatch.secrets.token_hex", return_value="a" * 32):
+            prompt = self.claim()
+        self.assertTrue(prompt.startswith("The owner sent this message from their private Telegram chat."))
+        self.assertIn(LEGACY_MARKER, prompt)
+        self.turn()
+        self.delivery(self.legacy_prompt())
+        self.item("new-turn", "final", 12, "agentMessage", phase="final_answer", text="Do not relay")
+        self.assertEqual(self.resolve(), {"matched": 0, "answered": 0})
+        self.assertEqual(self.state(), "claimed")
+        self.assertEqual(self.output(), [])
 
     def test_direct_app_server_requires_exact_native_user_item_and_client_id(self):
         result = claim(self.queue, SCOPE, **self.route, baseline=BASELINE | {"source_thread_id": None},
@@ -129,15 +185,15 @@ class NativeDispatchTests(unittest.TestCase):
         self.turn(user="native-user")
         self.item("new-turn", "native-user", 11, "userMessage", clientId="different-client",
                   content=[{"type": "text", "text": result["prompt"]}])
-        self.item("new-turn", "final", 12, "agentMessage", phase="final_answer", text="Новый результат.")
+        self.item("new-turn", "final", 12, "agentMessage", phase="final_answer", text="New result.")
         self.assertEqual(self.resolve(), {"matched": 0, "answered": 0})
-        self.item("new-turn", "unrelated", 13, "agentMessage", phase="commentary", text="Ход работы.")
+        self.item("new-turn", "unrelated", 13, "agentMessage", phase="commentary", text="Work in progress.")
         with self.history:
             self.history.execute("DELETE FROM thread_items WHERE item_id='native-user'")
         self.item("new-turn", "native-user", 11, "userMessage", clientId=result["client_message_id"],
                   content=[{"type": "text", "text": result["prompt"]}])
         self.assertEqual(self.resolve(), {"matched": 1, "answered": 1})
-        self.assertIn("Новый результат.", self.output()[0]["text"])
+        self.assertIn("New result.", self.output()[0]["text"])
 
     def test_queue_receipt_is_typed_and_cannot_resolve_without_exact_input(self):
         delivery = claim(self.queue, SCOPE, **self.route, baseline=BASELINE | {"source_thread_id": None},
@@ -160,7 +216,7 @@ class NativeDispatchTests(unittest.TestCase):
         self.item("new-turn", "native-user", 11, "userMessage",
                   content=[{"type": "text", "text": delivery["prompt"]}])
         self.item("new-turn", "final", 12, "agentMessage", phase="final_answer",
-                  text="Нужен ответ\nКакой из двух вариантов использовать?")
+                  text="Reply needed\nWhich of the two options should I use?")
         self.assertEqual(self.resolve(), {"matched": 0, "answered": 0})
         self.assertTrue(record_receipt(self.queue, SCOPE, **self.route,
                                       receipt={"threadId": THREAD, "turnId": "new-turn"}))
@@ -168,8 +224,8 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertTrue(record_receipt(self.queue, SCOPE, **self.route,
                                       receipt={"threadId": THREAD, "turnId": "new-turn"}))
         text = self.output()[0]["text"]
-        self.assertIn("Нужен ответ", text)
-        self.assertIn("Какой из двух вариантов использовать?", text)
+        self.assertIn("Reply needed", text)
+        self.assertIn("Which of the two options should I use?", text)
 
     def test_provisional_receipt_is_route_bound_and_cannot_replace_proof(self):
         prompt = self.claim()
@@ -225,7 +281,7 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertEqual(self.state(), "answered")
         self.assertEqual(self.queue.next_pending()["id"], following)
         self.assertEqual([row["text"] for row in self.output() if row["inbox_id"] == self.id],
-                         [f"Запрос #{self.id} завершён. Проверьте результат в чате Codex."])
+                         [f"Request #{self.id} completed. Check the Codex chat for the result."])
         return following
 
     def test_completed_without_final_releases_queue(self):
@@ -244,7 +300,7 @@ class NativeDispatchTests(unittest.TestCase):
         self.assertEqual(self.resolve(), {"matched": 0, "answered": 0})
         self.assertEqual(self.queue.next_pending()["id"], following)
         self.assertEqual(len(self.output()), 1)
-        self.assertIn("был прерван", self.output()[0]["text"])
+        self.assertIn("was interrupted", self.output()[0]["text"])
         self.assertNotIn("Interrupted reply", self.output()[0]["text"])
 
     def test_hidden_subagent_and_secret_items_cannot_reach_telegram(self):
@@ -305,18 +361,18 @@ class NativeDispatchTests(unittest.TestCase):
                   text="Secret", questions=[{"title": "Sensitive prompt", "isSecret": True}])
         self.assertEqual(self.resolve(), {"matched": 0, "answered": 0})
         self.item("new-turn", "pending", 14, "agentMessage", phase="final_answer", delivery="async",
-                  text="Нужен выбор.", questions=[{"question": "Какой путь удобнее?",
-                                                  "options": [{"label": "Первый"}, {"label": "Второй"}]}])
+                  text="A choice is needed.", questions=[{"question": "Which path works better?",
+                                                  "options": [{"label": "First"}, {"label": "Second"}]}])
         self.assertEqual(self.resolve(), {"matched": 0, "answered": 1})
         self.assertEqual(self.state(), "delivered")
         before = self.queue.db.total_changes
         self.assertEqual(self.resolve(), {"matched": 0, "answered": 0})
         self.assertEqual(self.queue.db.total_changes, before)
         result = self.output()[0]["text"]
-        for value in ("Какой путь удобнее?", "Первый", "Второй"):
+        for value in ("Which path works better?", "First", "Second"):
             self.assertIn(value, result)
         self.assertNotIn("Do not relay", result)
-        self.assertIn("в чате Codex", result)
+        self.assertIn("in the Codex chat", result)
 
     def test_cli_rejects_malformed_input_without_echoing_it(self):
         stdout, stderr = io.StringIO(), io.StringIO()

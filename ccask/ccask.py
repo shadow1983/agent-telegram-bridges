@@ -1,37 +1,35 @@
 #!/usr/bin/env python3
-"""Хук Claude Code -> Telegram.
+"""Forward Claude Code questions and messages to Telegram.
 
-Один файл на три события (различаются по hook_event_name):
-  * PreToolUse / AskUserQuestion — вопрос уходит кнопками в Telegram, ответ
-    возвращается в Claude Code;
-  * Stop — итоговое сообщение Claude за ход дублируется в Telegram (в одну сторону);
-  * Notification — запрос ввода от Claude Code отображается в Telegram (в одну сторону).
+The hook handles three events identified by hook_event_name.
+  * PreToolUse / AskUserQuestion sends a question with buttons and returns the
+    answer to Claude Code.
+  * Stop mirrors Claude's final message for the turn.
+  * Notification mirrors requests for input.
 
-«Нет за компьютером» — это одно из двух:
-  * forced: включён вручную режим «я отошёл» (ccask_away.py on) и срок не истёк;
-  * auto:   клавиатуру и мышь не трогали auto_away_idle_min минут (по умолчанию 30;
-            0 — авто выключено; время простоя берётся у macOS через ioreg).
-Иначе вопрос идёт в терминал, как будто хука нет.
+Questions go to Telegram while the user is away (a manual override via
+ccask_away.py on or auto_away_idle_min minutes of macOS inactivity measured
+with ioreg). The installer sets a 5-minute threshold. The hook uses 30 minutes
+if the setting is omitted. Set it to 0 to disable automatic away mode.
+Otherwise, questions go to the terminal.
 
-Зеркала Stop и Notification сессии с живой регистрацией мода ccask-bridge при включённых
-уведомлениях (по умолчанию; notify.json рядом с конфигом, переключает /notify в боте)
-уходят всегда. При выключенных, а также из сессии без регистрации (разовый claude -p,
-сессия без мода) — только когда пользователя нет за компьютером. Отправляет зеркало отсоединённый
-дочерний процесс: хук возвращается сразу, и без сети ход не задерживается.
+Stop and Notification events from live ccask-bridge sessions are mirrored
+regardless of away mode when notifications are enabled. The /notify command
+updates notify.json, which defaults to enabled. When notifications are off or
+the session is unregistered (such as a one-off claude -p invocation), mirrors
+are sent while the user is away. A detached child sends the mirror so the
+hook can return immediately, even without a connection.
 
-Ход, начатый сообщением из Telegram (так отметил мод ccask-bridge этой сессии), — тоже
-«нет за компьютером», как forced: вопросы и уведомления идут в Telegram. А Stop в таком
-ходе и сразу после него молчит: ответ отправит сам мод.
+Turns started in Telegram use the same question and notification routing as
+manual away mode. The module sends the reply itself, so the hook skips Stop
+events during and immediately after the turn.
 
-В режиме auto хук, пока ждёт ответа, следит за простоем: вернулся за компьютер —
-вопрос сразу уходит в терминал. В режиме forced не следит: сказал «отошёл» — значит отошёл.
-
-Хук так же молча уступает терминалу, если:
-  * конфиг отсутствует или не заполнен;
-  * очередь к боту не подошла до конца отведённого времени;
-  * Telegram недоступен или ответа не было до конца отведённого времени.
-
-Любая ошибка — тихий выход с кодом 0. Сломать сессию хук не может.
+In automatic mode, the hook sends a pending question back to the terminal
+when the user returns. In manual mode, it keeps waiting for the Telegram reply.
+The hook also leaves the question to the terminal if configuration is
+missing or incomplete, the bot lock is unavailable before the deadline, or
+Telegram is unreachable or receives no reply in time. Errors exit silently
+with code 0 so the Claude Code session can continue.
 """
 
 from contextlib import closing
@@ -53,31 +51,31 @@ from telegram_content import DEFAULT_TITLE, _body, decision_text, format_notific
 
 CONFIG = common.config_path()
 LOCK = common.shared_lock_path()
-# ccask_listen.py: где регистрируются слушатели и куда им передавать чужие апдейты
+# Listener registrations and the spool used to hand off updates.
 LISTENERS = CONFIG.parent / "listeners"
 SPOOL = CONFIG.parent / "spool"
 SEEN = CONFIG.parent / "seen.json"
-SESSIONS = CONFIG.parent / "sessions"     # регистрации мода ccask-bridge
-SENT = CONFIG.parent / "sent.json"        # кто отправил сообщение (для ответов-реплаев)
-NOTIFY = CONFIG.parent / "notify.json"    # {"on": false} — уведомления выключены (/notify off)
+SESSIONS = CONFIG.parent / "sessions"     # ccask-bridge registrations.
+SENT = CONFIG.parent / "sent.json"        # Message senders for reply routing.
+NOTIFY = CONFIG.parent / "notify.json"    # /notify off writes {"on": false}.
 EVENTS = CONFIG.parent / "hook-events.sqlite3"
 EVENT_LIMIT = 4096
 SENT_TTL = 3 * 24 * 3600
-SESSION_LIVE = 60         # как в ccask_common.py: мод отмечается чаще
-LISTENER_GRACE = 15 * 60  # слушатель ушёл недавно — скоро вернётся, его апдейты не выбрасывать
+SESSION_LIVE = 60         # Maximum heartbeat age, as in ccask_common.py.
+LISTENER_GRACE = 15 * 60  # Retain updates for recently exited listeners.
 VERSION = "ccask 3.1 (2026-12-26)"
 AWAY = common.bridge_home() / ".claude" / "hooks" / ".ccask-away"
 API = "https://api.telegram.org/bot{token}/{method}"
 IOREG = "/usr/sbin/ioreg"
-POLL_CHUNK = 25          # секунд на один long-poll к Telegram
-AUTO_POLL_CHUNK = 10     # то же в режиме auto: чтобы быстро заметить возвращение
-BUTTON_LIMIT = 40        # максимум символов на подписи кнопки
-AUTO_IDLE_MIN = 30       # минут простоя по умолчанию (auto_away_idle_min)
-RETURN_IDLE_SEC = 60     # простой меньше этого — вернулся за компьютер
-MIRROR_TIMEOUT = 10      # секунд на отправку зеркального сообщения
-TG_LIMIT = 4096          # максимум символов в сообщении Telegram (считает в UTF-16)
-ELLIPSIS = "…"           # ставится в конце обрезанного сообщения
-TRANSCRIPT_TAIL = 200 * 1024   # сколько байт с конца транскрипта читать
+POLL_CHUNK = 25          # Seconds per Telegram long poll.
+AUTO_POLL_CHUNK = 10     # Check for the user's return more often in auto mode.
+BUTTON_LIMIT = 40        # Maximum characters in a button label.
+AUTO_IDLE_MIN = 30       # Default idle threshold in minutes (auto_away_idle_min).
+RETURN_IDLE_SEC = 60     # Shorter idle time means the user has returned.
+MIRROR_TIMEOUT = 10      # Seconds allowed to send a mirror.
+TG_LIMIT = 4096          # Telegram message limit in UTF-16 code units.
+ELLIPSIS = "…"           # Marks a truncated message.
+TRANSCRIPT_TAIL = 200 * 1024   # Bytes to read from the end of the transcript.
 ACTIONABLE_NOTIFICATIONS = {"elicitation_dialog", "elicitation_url_dialog"}
 REJECTED_SEND_CODES = {400, 401, 403, 404, 413, 414, 429}
 AUTOMATIC_INPUT = re.compile(
@@ -90,20 +88,20 @@ AUTO = "auto"
 
 
 def bail():
-    """Отдать вопрос терминалу."""
+    """Leave the question to the terminal."""
     sys.exit(0)
 
 
 class Returned(Exception):
-    """Пользователь вернулся за компьютер, пока хук ждал."""
+    """The user returned to the computer while the hook was waiting."""
 
 
 class MessageRejected(Exception):
-    """Telegram подтвердил, что сообщение не принято."""
+    """Telegram explicitly rejected the message."""
 
 
 def idle_seconds():
-    """Сколько секунд не трогали клавиатуру и мышь (macOS). None — узнать не удалось."""
+    """Return seconds of keyboard and mouse inactivity on macOS, or None if unknown."""
     try:
         out = subprocess.run(
             [IOREG, "-c", "IOHIDSystem"],
@@ -116,7 +114,7 @@ def idle_seconds():
 
 
 def auto_threshold_sec(cfg):
-    """Порог простоя для режима auto в секундах; 0 — авто выключено."""
+    """Return the automatic idle threshold in seconds, or 0 if disabled."""
     try:
         minutes = float(cfg.get("auto_away_idle_min", AUTO_IDLE_MIN))
     except Exception:
@@ -125,7 +123,7 @@ def auto_threshold_sec(cfg):
 
 
 def forced_away():
-    """True, если пользователь сказал, что отошёл, и срок ещё не истёк."""
+    """Return whether the manual away override is still active."""
     try:
         until = float(AWAY.read_text().strip())
     except Exception:
@@ -137,7 +135,7 @@ def forced_away():
 
 
 def away_state(cfg):
-    """FORCED, AUTO или None (за компьютером)."""
+    """Return FORCED, AUTO, or None when the user is at the computer."""
     if forced_away():
         return FORCED
     threshold = auto_threshold_sec(cfg)
@@ -149,13 +147,13 @@ def away_state(cfg):
 
 
 def came_back():
-    """True, если клавиатуру или мышь только что трогали."""
+    """Return whether the keyboard or mouse was used recently."""
     idle = idle_seconds()
     return idle is not None and idle < RETURN_IDLE_SEC
 
 
 def notify_on():
-    """Включены ли уведомления. Нет файла или любая ошибка — включены."""
+    """Return whether notifications are on, defaulting to on if reading fails."""
     try:
         return json.loads(NOTIFY.read_text())["on"] is not False
     except Exception:
@@ -167,7 +165,7 @@ def never():
 
 
 def wait_for_lock(fd, deadline, should_abort=never):
-    """Ждёт своей очереди к боту: говорить с ним может только один хук за раз."""
+    """Wait for exclusive access to the bot."""
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -179,7 +177,7 @@ def wait_for_lock(fd, deadline, should_abort=never):
 
 
 def proc_start(pid):
-    """Время запуска процесса (как в ccask_common.py). None — узнать не удалось."""
+    """Return the process start time as in ccask_common.py, or None if unknown."""
     try:
         with open(f"/proc/{int(pid)}/stat") as f:
             return f.read().rsplit(")", 1)[1].split()[19]
@@ -194,7 +192,7 @@ def proc_start(pid):
 
 
 def registration_live(info):
-    """pid жив, и это тот же процесс, что регистрировался (совпало время запуска)."""
+    """Check that the PID is live and still belongs to the registered process."""
     if not isinstance(info, dict) or "start" not in info:
         return False
     try:
@@ -210,9 +208,10 @@ def registration_live(info):
 
 
 def listeners_running():
-    """Слушает ли кто-то ccask_listen.py: живая регистрация или слушатель, ушедший
-    не больше LISTENER_GRACE назад (он выходит после каждого сообщения и запускается
-    снова). Мёртвые регистрации удаляются. Никого — всё как раньше."""
+    """Check for live or recently exited listeners, and remove dead registrations.
+
+    A listener can exit after each message and restart within LISTENER_GRACE.
+    """
     found = False
     try:
         for reg in LISTENERS.glob("*.json"):
@@ -237,7 +236,7 @@ def listeners_running():
 
 
 def spool(upd):
-    """Отдать слушателям апдейт, который вопросу не нужен (текст до вопроса, тап «Кому?»)."""
+    """Save updates unrelated to the question for listeners to handle."""
     try:
         SPOOL.mkdir(parents=True, exist_ok=True, mode=0o700)
         uid = int(upd["update_id"])
@@ -263,7 +262,7 @@ def from_owner(upd, chat_id):
 
 
 def clip(text, limit=TG_LIMIT):
-    """Обрезать под лимит Telegram: начало остаётся, в конце «…»."""
+    """Keep the start of the message and add an ellipsis if it exceeds Telegram's limit."""
     raw = text.encode("utf-16-le", errors="surrogatepass")
     if len(raw) <= limit * 2:
         return text
@@ -319,10 +318,9 @@ class Bot:
             pass
 
     def drain(self):
-        """Пропустить всё, что накопилось до запуска, чтобы не поймать старый тап.
+        """Skip earlier updates so stale button taps cannot answer a new question.
 
-        Если слушают ccask_listen.py, накопившиеся тексты и тапы «Кому?» из нашего
-        чата не выбрасываются, а передаются им через SPOOL.
+        If listeners exist, spool the owner's queued messages and routing taps.
         """
         listening = listeners_running()
         payload = {"timeout": 0} if listening else {"offset": -1, "timeout": 0}
@@ -341,8 +339,7 @@ class Bot:
             self.offset = updates[-1]["update_id"] + 1
 
     def confirm(self):
-        """Подтвердить Telegram'у прочитанное, чтобы слушатель не принял ответ на вопрос
-        за новое сообщение. Только когда слушатели есть: иначе всё как раньше."""
+        """Acknowledge processed updates when listeners could see the reply again."""
         if self.offset is None or not listeners_running():
             return
         try:
@@ -351,9 +348,9 @@ class Bot:
             pass
 
     def poll(self, deadline, should_abort=never):
-        """Отдаёт апдейты из нашего чата, пока не истечёт дедлайн.
+        """Yield owner updates until the deadline.
 
-        Перед каждым заходом спрашивает should_abort(); если да — бросает Returned.
+        Raise Returned if should_abort() is true before a poll.
         """
         while time.time() < deadline:
             if should_abort():
@@ -374,7 +371,7 @@ class Bot:
 
 
 def render(question, chosen, project):
-    """Текст сообщения с вопросом и списком вариантов."""
+    """Render a question and its options."""
     lines = []
     if isinstance(question.get("header"), str) and question["header"]:
         lines.append(question["header"])
@@ -387,8 +384,8 @@ def render(question, chosen, project):
             lines.append(f"   {opt['description']}")
     lines.append("")
     if question.get("multiSelect"):
-        lines.append("Можно отметить несколько и нажать «Готово».")
-    lines.append("✍️ Свой вариант отправь через «Ответить» именно на это сообщение.")
+        lines.append("Select as many options as you need, then tap Done.")
+    lines.append("✍️ Use Reply on this message to send your own answer.")
     return format_notification(project, "decision", "\n".join(lines), provider="Claude")
 
 
@@ -402,11 +399,11 @@ def keyboard_for(question, nonce, chosen):
             label = ("☑ " if i in chosen else "☐ ") + label
         rows.append([{"text": label, "callback_data": f"{nonce}:{i}"}])
     if question.get("multiSelect"):
-        rows.append([{"text": "✅ Готово", "callback_data": f"{nonce}:done"}])
+        rows.append([{"text": "✅ Done", "callback_data": f"{nonce}:done"}])
     return rows
 
 
-# Должны совпадать с COMMAND_RE и FORWARD_KEYS в ccask_listen.py (этот файл от него не зависит).
+# Keep these in sync with ccask_listen.py. Both scripts can run independently.
 COMMAND_RE = re.compile(r"\s*/(?:(sessions|session|chats|chat|status|help|start|s)(?:@\S+)?"
                         r"|(notify)(?:@\S+)?(?:\s+(.*?))?)\s*$", re.I | re.S)
 FORWARD_KEYS = ("forward_origin", "forward_from", "forward_from_chat",
@@ -416,7 +413,7 @@ FORWARD_KEYS = ("forward_origin", "forward_from", "forward_from_chat",
 def close_question(bot, msg_id, project, question, icon, status, answer=""):
     title = safe_title(project)
     if title == DEFAULT_TITLE:
-        title = "Чат Claude"
+        title = "Claude chat"
     prompt, _ = _body(question["question"], question=True)
     answer, _ = _body(answer, question=True)
     text = f"{icon} {title} · {status}"
@@ -428,7 +425,7 @@ def close_question(bot, msg_id, project, question, icon, status, answer=""):
 
 
 def ask(bot, question, deadline, project, should_abort=never, claim=()):
-    """Задать один вопрос. Возвращает строку-ответ или None, если не дождались."""
+    """Ask one question and return the answer, or None if the wait ended first."""
     nonce = os.urandom(4).hex()
     chosen = set()
     options = question["options"]
@@ -440,7 +437,7 @@ def ask(bot, question, deadline, project, should_abort=never, claim=()):
         raise
 
     def finish(text):
-        close_question(bot, msg_id, project, question, "✅", "Ответ принят", text)
+        close_question(bot, msg_id, project, question, "✅", "Answer accepted", text)
         return text
 
     try:
@@ -467,11 +464,11 @@ def ask(bot, question, deadline, project, should_abort=never, claim=()):
                 continue
             if data.startswith("route:"):
                 if listeners_running():
-                    spool(upd)              # тап по «Кому?» слушателя — отдать ему
+                    spool(upd)              # Let the listener handle its routing tap.
                 continue
             prefix, _, key = data.partition(":")
             if prefix != nonce or cq["message"].get("message_id") != msg_id:
-                continue                    # тап по чужому или старому вопросу
+                continue                    # The tap belongs to a different question.
 
             if key == "done":
                 if not chosen:
@@ -486,15 +483,15 @@ def ask(bot, question, deadline, project, should_abort=never, claim=()):
             chosen.symmetric_difference_update({idx})
             bot.edit(msg_id, render(question, chosen, project), keyboard_for(question, nonce, chosen))
     except Returned:
-        close_question(bot, msg_id, project, question, "⌨️", "Вопрос передан в терминал")
+        close_question(bot, msg_id, project, question, "⌨️", "Question moved to the terminal")
         return None
 
-    close_question(bot, msg_id, project, question, "⌛️", "Время вышло. Вопрос передан в терминал")
+    close_question(bot, msg_id, project, question, "⌛️", "Timed out. Question moved to the terminal")
     return None
 
 
 def answer_questions(bot, questions, project, wait, should_abort, claim):
-    """PreToolUse: задать вопросы в Telegram и вернуть ответы в Claude Code."""
+    """Ask PreToolUse questions in Telegram and return answers to Claude Code."""
     try:
         LOCK.parent.mkdir(parents=True, exist_ok=True)
         lock_fd = os.open(str(LOCK), os.O_CREAT | os.O_RDWR, 0o600)
@@ -504,9 +501,9 @@ def answer_questions(bot, questions, project, wait, should_abort, claim):
         raise
     if not acquired:
         release_event(claim)
-        bail()                          # очередь так и не подошла (или вернулся)
+        bail()                          # The lock wait expired or the user returned.
 
-    # свой час начинается, когда подошла очередь, а не когда встали в неё
+    # The configured answer timeout begins when the bot lock is acquired.
     deadline = time.time() + wait
 
     try:
@@ -518,9 +515,9 @@ def answer_questions(bot, questions, project, wait, should_abort, claim):
     answers = {}
     for question in questions:
         answer = ask(bot, question, deadline, project, should_abort, claim)
-        claim = ()                      # вопрос уже показан; повторно первый больше не отправляем
+        claim = ()                      # The first question was already shown.
         if answer is None:
-            bail()                      # не дождались — весь вопрос в терминал
+            bail()                      # The terminal handles the entire question set.
         answers[question["question"]] = answer
 
     bot.confirm()
@@ -534,7 +531,7 @@ def answer_questions(bot, questions, project, wait, should_abort, claim):
 
 
 def block_text(content):
-    """Текст из message.content: это либо строка, либо список блоков."""
+    """Read text from message.content, which can be a string or a list of blocks."""
     if isinstance(content, str):
         return content.strip()
     if not isinstance(content, list):
@@ -569,7 +566,7 @@ def secondary(record):
 
 
 def transcript_turn(event, direct):
-    """Последний видимый ход, ключ хода и признак фонового запуска."""
+    """Return the last visible turn, its key, and whether it ran in the background."""
     prompt_id = field(event, "prompt_id", "promptId", "turn_id", "turnId")
     session = field(event, "session_id", "sessionId")
     path = field(event, "transcript_path", "transcriptPath")
@@ -604,7 +601,7 @@ def transcript_turn(event, direct):
             continue
         record_prompt = field(rec, "prompt_id", "promptId", "turn_id", "turnId")
         if prompt_id and record_prompt and prompt_id != record_prompt:
-            break                   # транскрипт может отставать от данных хука
+            break                   # The transcript may lag behind the hook event.
         if rec["type"] == "assistant" and not final:
             content = message.get("content")
             invoked_tool = isinstance(content, list) and any(
@@ -631,10 +628,10 @@ def transcript_turn(event, direct):
 
 
 def claim_event(event, kind, identity, text):
-    """Устойчивый к параллельным хукам захват. В базе только хэши."""
+    """Claim the event across concurrent hooks. The database stores only hashes."""
     session = field(event, "session_id", "sessionId", "transcript_path", "transcriptPath")
     if not session:
-        return ()                     # старый хук без метаданных не связываем с чужой сессией
+        return ()                     # Legacy hooks lack a session identity for deduplication.
     if kind == "PreToolUse":
         tool = field(event, "tool_use_id", "toolUseId")
         if tool:
@@ -651,7 +648,7 @@ def claim_event(event, kind, identity, text):
     fd = os.open(EVENTS, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "rb") as f:
         if os.fstat(f.fileno()).st_mode & 0o077:
-            raise ValueError("Состояние уведомлений должно быть приватным")
+            raise ValueError("Notification state must be private")
     with closing(sqlite3.connect(EVENTS, timeout=2)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS events (key TEXT UNIQUE, digest TEXT NOT NULL, at REAL NOT NULL)")
         db.execute("BEGIN IMMEDIATE")
@@ -683,18 +680,20 @@ def question_body(questions):
         for value in [question["question"], *(option["label"] for option in options)]:
             visible, omitted = _body(value, question=True)
             if not visible or omitted:
-                return None          # кнопка содержит исходную подпись
+                return None          # A button would expose the original label.
     return text
 
 
 def mirror(bot, text):
-    """Одностороннее зеркало: только sendMessage, без очереди и без ожидания."""
+    """Send a one-way mirror without queuing or waiting for a reply."""
     return bot.send(clip(text), timeout=MIRROR_TIMEOUT)
 
 
 def mirror_detached(bot, text, event, project, claim):
-    """mirror() и remember() в отсоединённом дочернем процессе, чтобы хук вернулся сразу.
-    fork не вышел — всё в этом процессе."""
+    """Run mirror() and remember() in a detached child so the hook can return.
+
+    Fall back to the current process if fork fails.
+    """
     try:
         pid = os.fork()
     except OSError:
@@ -706,7 +705,7 @@ def mirror_detached(bot, text, event, project, claim):
             try:
                 os.setsid()
                 null = os.open(os.devnull, os.O_RDWR)
-                for fd in (0, 1, 2):        # иначе Claude Code ждал бы закрытия его каналов
+                for fd in (0, 1, 2):        # Let Claude Code stop waiting on inherited streams.
                     os.dup2(null, fd)
             except OSError:
                 release_event(claim)
@@ -723,7 +722,7 @@ def mirror_detached(bot, text, event, project, claim):
 
 
 def registration(event):
-    """Регистрация этой сессии, если её мод жив; иначе {} — всё как без мода."""
+    """Return the live module registration for this session, or an empty dict."""
     try:
         info = json.loads((SESSIONS / f"{event['session_id']}.json").read_text())
         return info if abs(time.time() - info["heartbeat"]) <= SESSION_LIVE else {}
@@ -732,8 +731,7 @@ def registration(event):
 
 
 def telegram_turn(event, grace=False):
-    """Идёт ход, начатый из Telegram. grace — считать и первые секунды после хода
-    (tg_turn_until)."""
+    """Check for a turn started in Telegram, optionally including tg_turn_until."""
     info = registration(event)
     try:
         return info.get("tg_turn") is True or (
@@ -743,7 +741,7 @@ def telegram_turn(event, grace=False):
 
 
 def one_line(info, field):
-    """Поле регистрации одной строкой; "" — нет или не строка."""
+    """Read a registration string on one line, defaulting to an empty string."""
     value = info.get(field)
     if not isinstance(value, str):
         return ""
@@ -751,9 +749,12 @@ def one_line(info, field):
 
 
 def remember(message_id, event, project):
-    """Записать в sent.json, чьё это сообщение: реплай на него уйдёт этой сессии.
-    Формат и лок — как у record_sent в ccask_common.py. Лок занят — не ждём: на реплай
-    бот спросит «Кому?». "mirror" — проект мог и не слушать Telegram."""
+    """Record the sender in sent.json so replies reach this session.
+
+    Share the format and lock used by ccask_common.record_sent. If the lock is
+    busy, the bot can prompt for a recipient on reply. A mirror can come from a
+    project without a Telegram listener.
+    """
     try:
         info = registration(event)
         if info:
@@ -800,7 +801,7 @@ def main():
         bail()
     kind = event.get("hook_event_name") or ("PreToolUse" if "tool_name" in event else "")
 
-    # Не читаем конфиг для дочерних сессий и несодержательных событий.
+    # Skip configuration for child sessions and events without visible content.
     if not public_item(event) or secondary(event) or event.get("stop_hook_active") or event.get("stopHookActive"):
         bail()
     questions = []
@@ -816,7 +817,7 @@ def main():
         text = field(event, "message")
     elif kind == "Stop":
         if telegram_turn(event, grace=True):
-            bail()                    # ответ отправит мод
+            bail()                    # The module sends the reply.
         text = field(event, "last_assistant_message")
         result_type = "completed"
     else:
@@ -840,12 +841,12 @@ def main():
     token = cfg["bot_token"].strip()
     chat_id = str(cfg["chat_id"]).strip()
 
-    # зеркалам сессии с модом при включённых уведомлениях неважно, где пользователь
+    # Live sessions with notifications enabled can mirror regardless of away mode.
     info = registration(event)
     if kind == "PreToolUse" or not info or not notify_on():
         mode = FORCED if telegram_turn(event) else away_state(cfg)
         if not mode:
-            bail()                      # за компьютером — всё в терминале
+            bail()                      # Keep the interaction in the terminal.
 
     project = os.path.basename(str(event.get("cwd") or "").rstrip("/"))
     name = safe_title(one_line(info, "project") or project)
@@ -863,7 +864,7 @@ def main():
     if claim is None:
         bail()
     if kind == "PreToolUse":
-        auto = mode == AUTO           # сам сказал «отошёл» — за простоем не следим
+        auto = mode == AUTO           # Only automatic mode tracks inactivity.
         bot = Bot(token, chat_id, AUTO_POLL_CHUNK if auto else POLL_CHUNK)
         answer_questions(bot, questions, header, cfg.get("wait_timeout_sec", 3600),
                          came_back if auto else never, claim)

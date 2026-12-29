@@ -1,15 +1,15 @@
-"""Общее для ccask_listen.py и ccask_send.py: конфиг, пути и права состояния, локи,
-регистрации слушателей, вызов Telegram API, нарезка текста.
+"""Shared configuration, state paths and permissions, locks, listener
+registrations, Telegram API calls, and text splitting.
 
-Хук и демон используют общий конфиг, лок ~/.claude/hooks/.ccask.lock и папки
-состояния. Установленная копия привязана к домашней папке при установке.
+The hook and daemon share their configuration, state directories, and
+~/.claude/hooks/.ccask.lock. Installation binds the scripts to a home directory.
 
-Папки sessions/ и outbox/ пишет мод ccask-bridge, работающий внутри каждой сессии
-Claude: в первой — кто открыт и чем занят, во второй — готовые ответы. Мод же
-забирает сообщения из inbox/<key>/.
+The ccask-bridge module in each Claude session records its status in sessions/,
+writes replies to outbox/, and takes incoming messages from inbox/<key>/.
 
-Токен живёт только в памяти: не печатается, не пишется в лог, не попадает в аргументы.
-Все создаваемые папки — 0700, файлы — 0600; права самой ~/.config/ccask не меняются.
+The token is held in memory and stays out of output, logs, and arguments. New
+directories use mode 0700 and new files use 0600. The state directory retains
+its existing permissions.
 """
 
 import contextlib
@@ -29,22 +29,22 @@ from telegram_content import DEFAULT_TITLE, safe_title
 INSTALL_HOME = None  # Bound by setup_claude.py in its installed copy.
 VERSION = "ccask 3.1 (2026-12-26)"
 API = "https://api.telegram.org/bot{token}/{method}"
-TG_LIMIT = 4096          # максимум символов в сообщении Telegram (считает в UTF-16)
-SENT_TTL = 3 * 24 * 3600 # сколько помнить, какой проект отправил сообщение
-KNOWN_TTL = 15 * 60      # проект «известен» столько после ухода его слушателя
-MAX_AGE = 15 * 60        # сообщение из Telegram старше не доставляем
+TG_LIMIT = 4096          # Telegram message limit in UTF-16 code units.
+SENT_TTL = 3 * 24 * 3600 # Retention for the mapping from messages to their senders.
+KNOWN_TTL = 15 * 60      # Keep a project known for this long after its listener exits.
+MAX_AGE = 15 * 60        # Maximum delivery age for a Telegram message.
 NAME_BAD = re.compile(r"[^\w.-]")
-SESSION_LIVE = 60        # сессия жива, если мод отмечался не раньше стольких секунд назад
-SESSION_TTL = 24 * 3600  # регистрация старше — мусор
+SESSION_LIVE = 60        # Maximum heartbeat age for a live session.
+SESSION_TTL = 24 * 3600  # Retention for stale session registrations.
 SESSION_KEY = re.compile(r"s-[0-9a-fA-F]{8}")
-TITLE_LIMIT = 80         # название сессии в сообщениях бота
+TITLE_LIMIT = 80         # Session title limit in bot messages.
 
 
 class ConfigError(Exception):
-    """Конфига нет или он не заполнен. Текст ошибки — без содержимого конфига."""
+    """Missing or incomplete configuration. The message omits its contents."""
 
 
-# ---------- пути и права ----------
+# ---------- paths and permissions ----------
 
 def bridge_home():
     return pathlib.Path(INSTALL_HOME) if INSTALL_HOME is not None else pathlib.Path.home()
@@ -60,28 +60,28 @@ def state_dir():
 
 
 def shared_lock_path():
-    """Тот же лок, что в ccask.py: getUpdates читает один процесс за раз."""
+    """Share the ccask.py lock so one process can call getUpdates at a time."""
     return bridge_home() / ".claude" / "hooks" / ".ccask.lock"
 
 
 def listeners_dir():
-    return state_dir() / "listeners"     # то же имя, что LISTENERS в ccask.py
+    return state_dir() / "listeners"     # Matches LISTENERS in ccask.py.
 
 
 def spool_dir():
-    return state_dir() / "spool"         # то же имя, что SPOOL в ccask.py
+    return state_dir() / "spool"         # Matches SPOOL in ccask.py.
 
 
 def seen_path():
-    return state_dir() / "seen.json"     # то же имя, что SEEN в ccask.py
+    return state_dir() / "seen.json"     # Matches SEEN in ccask.py.
 
 
 def sessions_dir():
-    return state_dir() / "sessions"      # то же имя, что SESSIONS в ccask.py
+    return state_dir() / "sessions"      # Matches SESSIONS in ccask.py.
 
 
 def notify_path():
-    return state_dir() / "notify.json"   # то же имя, что NOTIFY в ccask.py
+    return state_dir() / "notify.json"   # Matches NOTIFY in ccask.py.
 
 
 def outbox_dir():
@@ -89,7 +89,7 @@ def outbox_dir():
 
 
 def safe_project(name):
-    """Имя проекта, годное в имя папки: буквы, цифры, «-», «_», «.»; не «.»/«..», не пустое."""
+    """Return a safe, nonempty directory name using letters, digits, '-', '_', and '.'."""
     name = NAME_BAD.sub("_", (name or "").strip())
     if not name.strip("."):
         name = "_" * max(1, len(name))
@@ -99,7 +99,7 @@ def safe_project(name):
 
 
 def project_name(value):
-    """Имя проекта для обоих инструментов: заданное или имя текущей папки."""
+    """Use the supplied project name or default to the current directory name."""
     return safe_project((value or "").strip() or os.path.basename(os.getcwd().rstrip("/")))
 
 
@@ -108,9 +108,9 @@ def inbox_dir(project):
 
 
 def ensure_dir(path):
-    """Создать папку и недостающие промежуточные под state_dir с правами 0700.
+    """Create missing directories under state_dir with mode 0700.
 
-    Уже существующие папки (в том числе саму state_dir) не трогает.
+    Existing directories, including state_dir, retain their permissions.
     """
     path = pathlib.Path(path)
     base = state_dir()
@@ -126,12 +126,12 @@ def ensure_dir(path):
         cur = cur / part
         try:
             cur.mkdir(mode=0o700)
-            os.chmod(cur, 0o700)         # mkdir подчиняется umask — выставить явно
+            os.chmod(cur, 0o700)         # Set the mode explicitly because mkdir honors umask.
         except FileExistsError:
             pass
 
 
-# ---------- конфиг и API ----------
+# ---------- configuration and API ----------
 
 def read_private_json(path):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
@@ -147,12 +147,12 @@ def read_config():
     try:
         cfg = read_private_json(path) if INSTALL_HOME is not None else json.loads(path.read_text())
     except (OSError, ValueError):
-        raise ConfigError(f"не читается конфиг {path}") from None
+        raise ConfigError(f"Cannot read configuration at {path}") from None
     if not isinstance(cfg, dict):
-        raise ConfigError(f"неожиданный формат конфига {path}")
+        raise ConfigError(f"Unexpected configuration format at {path}")
     token, owner = cfg.get("bot_token"), cfg.get("chat_id")
     if not isinstance(token, str) or ":" not in token or owner is None or not str(owner).strip():
-        raise ConfigError(f"в конфиге {path} не заполнены bot_token или chat_id")
+        raise ConfigError(f"Missing bot_token or chat_id in {path}")
     if INSTALL_HOME is not None:
         pairing = bridge_home() / ".config" / "agent-telegram-bridges" / "identities.json"
         try:
@@ -171,7 +171,7 @@ def read_config():
 
 
 def load_config():
-    """(token, chat_id) из конфига или ConfigError."""
+    """Return (token, chat_id) from the configuration or raise ConfigError."""
     cfg = read_config()
     return cfg["bot_token"].strip(), str(cfg["chat_id"]).strip()
 
@@ -191,18 +191,18 @@ def http_code(exc):
 
 
 def is_permanent(exc):
-    """Ошибка, которую повтор не исправит: 4xx, кроме 429 (подождать)."""
+    """Treat 4xx errors as permanent except 429, which can be retried after a delay."""
     code = http_code(exc)
     return code is not None and 400 <= code < 500 and code != 429
 
 
 def describe_error(exc):
-    """Короткое описание ошибки сети без URL (в URL — токен)."""
+    """Describe a network error without exposing the token in the URL."""
     code = http_code(exc)
     return f"HTTP {code}" if code is not None else type(exc).__name__
 
 
-# ---------- файлы ----------
+# ---------- files ----------
 
 def try_lock(fd):
     try:
@@ -226,7 +226,7 @@ def open_lock(path):
 
 @contextlib.contextmanager
 def file_lock(path):
-    """Короткий блокирующий лок для read-modify-write маленьких файлов."""
+    """Hold a short blocking lock while updating a small file."""
     fd = open_lock(path)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -236,7 +236,7 @@ def file_lock(path):
 
 
 def write_json(path, obj):
-    """Атомарная запись (права 600): читатель видит либо старый файл, либо новый."""
+    """Write a mode 0600 file atomically so readers see a complete version."""
     ensure_dir(path.parent)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(3).hex()}.tmp")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -253,18 +253,17 @@ def read_json(path, default):
 
 
 def notify_on():
-    """Уведомления включены? Как в ccask.py: нет файла или он испорчен — да."""
+    """Match ccask.py and default to enabled if the setting cannot be read."""
     try:
         return json.loads(notify_path().read_text())["on"] is not False
     except Exception:
         return True
 
 
-# ---------- регистрации слушателей ----------
+# ---------- listener registrations ----------
 
 def proc_start(pid):
-    """Метка времени запуска процесса (чтобы чужой процесс с тем же pid не считался).
-    None — узнать не удалось."""
+    """Return the process start time to detect PID reuse, or None if unknown."""
     try:
         with open(f"/proc/{int(pid)}/stat") as f:
             return f.read().rsplit(")", 1)[1].split()[19]
@@ -279,8 +278,10 @@ def proc_start(pid):
 
 
 def registration_live(info):
-    """Регистрация живая: pid жив и это тот же процесс (совпало время запуска).
-    Если время сейчас узнать не удалось — верим pid'у, чтобы не снять живого."""
+    """A registration is live when its PID and process start time still match.
+
+    Trust the PID when the start time is unavailable.
+    """
     if not isinstance(info, dict) or "start" not in info:
         return False
     try:
@@ -320,8 +321,8 @@ def forget_seen(projects):
 
 
 def live_projects():
-    """Проекты работающих слушателей. Мёртвые регистрации (процесс умер или pid занят
-    другим процессом) удаляются, и такой проект сразу перестаёт быть «известным»."""
+    """Return projects with live listeners. Drop stale registrations and forget
+    their projects immediately when a process has exited or its PID was reused."""
     live, dead = set(), set()
     folder = listeners_dir()
     if not folder.exists():
@@ -329,7 +330,7 @@ def live_projects():
     for reg in folder.glob("*.json"):
         info = read_json(reg, None)
         if registration_live(info):
-            if info.get("project"):         # у демона (--daemon) проекта нет
+            if info.get("project"):         # The daemon has no project.
                 live.add(info["project"])
             continue
         reg.unlink(missing_ok=True)
@@ -341,8 +342,10 @@ def live_projects():
 
 
 def known_projects():
-    """(все известные проекты по порядку, работающие сейчас). «Известный» — слушает
-    сейчас или слушал в последние KNOWN_TTL секунд."""
+    """Return sorted known projects and currently live projects.
+
+    A project is known while it listens and for KNOWN_TTL seconds afterward.
+    """
     live = live_projects()
     seen = read_json(seen_path(), {})
     now = time.time()
@@ -353,16 +356,16 @@ def known_projects():
     return sorted(known, key=str.lower), live
 
 
-# ---------- сессии с модом ccask-bridge ----------
+# ---------- ccask-bridge sessions ----------
 
 def number(value):
-    """Число из чужого файла; всё остальное (нет поля, строка, NaN) — 0."""
+    """Read a numeric field from another process, defaulting to 0 for invalid values."""
     ok = isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) < 1e12
     return value if ok else 0
 
 
 def clean(text):
-    """Без половинок эмодзи (JS режет строки посередине): их нельзя ни записать, ни отправить."""
+    """Strip unpaired surrogates left by JavaScript string slicing."""
     return text.encode("utf-8", "ignore").decode()
 
 
@@ -371,14 +374,14 @@ def one_line(value):
 
 
 def deadline_of(item):
-    """До какого времени сообщение из ящика годится: expires или 15 минут от date."""
+    """Return expires if present, or 15 minutes after date."""
     if not isinstance(item, dict):
         return 0
     return number(item.get("expires")) or number(item.get("date")) + MAX_AGE
 
 
 def is_session(target):
-    """Адресат — сессия с модом (её key), а не проект слушателя."""
+    """Check whether the recipient is a ccask-bridge session key."""
     return isinstance(target, str) and SESSION_KEY.fullmatch(target) is not None
 
 
@@ -390,8 +393,11 @@ def display_title(value, fallback):
 
 
 def sessions():
-    """Зарегистрированные сессии по названию: {key: {title, project, state, since, beat,
-    live}}. Файлу не верим: поля могут отсутствовать или быть не того типа."""
+    """Return sessions by key, sorted by title.
+
+    Each entry contains title, project, state, since, beat, and live. The state
+    files may contain missing or incorrectly typed fields.
+    """
     found = {}
     folder = sessions_dir()
     if not folder.exists():
@@ -402,7 +408,7 @@ def sessions():
         if not isinstance(info, dict):
             info = {}
         beat = number(info.get("heartbeat"))
-        live = abs(now - beat) <= SESSION_LIVE   # отметка из будущего — тоже не жива
+        live = abs(now - beat) <= SESSION_LIVE   # Allow only the same skew into the future.
         try:
             last = beat if 0 < beat <= now + SESSION_LIVE else f.stat().st_mtime
             if last < now - SESSION_TTL:
@@ -429,17 +435,19 @@ def sessions():
     return dict(sorted(found.items(), key=lambda kv: (kv[1]["title"].lower(), kv[0])))
 
 
-# ---------- кто что отправил ----------
+# ---------- reply routing ----------
 
 def sent_map_path():
     return state_dir() / "sent.json"
 
 
 def record_sent(message_id, project, title=None):
-    """Запомнить, что сообщение message_id отправил проект или сессия project (для
-    ответов-реплаев). title — название сессии: пригодится, когда она уже закрыта."""
+    """Remember which project or session sent message_id so replies reach it.
+
+    Keep the session title available after the session closes.
+    """
     if not isinstance(project, str) or safe_project(project) != project:
-        return                              # чужой файл принёс не имя
+        return                              # The file had an invalid project name.
     now = time.time()
     with file_lock(state_dir() / "sent.lock"):
         sent = read_json(sent_map_path(), {})
@@ -466,18 +474,18 @@ def sent_project(message_id):
     return project if isinstance(project, str) else None
 
 
-# ---------- текст ----------
+# ---------- text ----------
 
 def utf16_len(text):
     return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
 
 
 def split_text(text, limit=TG_LIMIT):
-    """Нарезать на куски не длиннее limit единиц UTF-16.
+    """Split text into chunks of at most limit UTF-16 code units.
 
-    Режет по последнему переводу строки во второй половине куска, иначе — ровно по
-    лимиту. Склейка кусков даёт исходный текст; куски из одних пробелов выкидываются
-    (Telegram их не принимает).
+    Break at the last newline in the second half when available, or at the
+    limit. The chunks preserve the original text apart from whitespace-only
+    chunks, which Telegram rejects.
     """
     chunks = []
     while text:

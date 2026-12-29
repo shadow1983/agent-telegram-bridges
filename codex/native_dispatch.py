@@ -17,7 +17,35 @@ from telegram_transport import OWNER_ID, require_configuration
 HISTORY = Path.home() / ".codex/thread_history_1.sqlite"
 ACTIVATION_KEY = "telegram_dispatch_activation"
 DELIVERY_PREFIX = "<codex_delegation>\n"
-QUESTION_HEADING = "Нужен ответ"
+QUESTION_HEADING = "Reply needed"
+_PROMPT_VARIANT = "en-v1"
+
+# These literals match history for claims made before prompt variants were recorded.
+_LEGACY_QUESTION_HEADING = "\u041d\u0443\u0436\u0435\u043d \u043e\u0442\u0432\u0435\u0442"
+_LEGACY_PROMPT = (
+    "\u0421\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u0435 "
+    "\u0432\u043b\u0430\u0434\u0435\u043b\u044c\u0446\u0430 \u0438\u0437 \u0435\u0433\u043e "
+    "\u043b\u0438\u0447\u043d\u043e\u0433\u043e \u0447\u0430\u0442\u0430 Telegram. "
+    "\u0412\u044b\u043f\u043e\u043b\u043d\u044f\u0439\u0442\u0435 \u0437\u0430\u043f\u0440\u043e\u0441 "
+    "\u0441 \u043e\u0431\u044b\u0447\u043d\u044b\u043c\u0438 "
+    "\u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043d\u0438\u044f\u043c\u0438 Codex. "
+    "\u0415\u0441\u043b\u0438 \u043d\u0443\u0436\u043d\u043e \u043e\u0431\u044b\u0447\u043d\u043e\u0435 "
+    "\u0443\u0442\u043e\u0447\u043d\u0435\u043d\u0438\u0435, \u043d\u0430\u0447\u043d\u0438\u0442\u0435 "
+    "\u0444\u0438\u043d\u0430\u043b\u044c\u043d\u044b\u0439 \u043e\u0442\u0432\u0435\u0442 \u0441 "
+    "\u043e\u0442\u0434\u0435\u043b\u044c\u043d\u043e\u0439 \u0441\u0442\u0440\u043e\u043a\u0438 "
+    "\xab{heading}\xbb \u0438 \u0437\u0430\u0434\u0430\u0439\u0442\u0435 "
+    "\u043a\u043e\u0440\u043e\u0442\u043a\u0438\u0439 \u0432\u043e\u043f\u0440\u043e\u0441 \u0441 "
+    "\u0432\u0430\u0440\u0438\u0430\u043d\u0442\u0430\u043c\u0438, \u0435\u0441\u043b\u0438 "
+    "\u043e\u043d\u0438 \u0435\u0441\u0442\u044c. \u0415\u0441\u043b\u0438 "
+    "\u043d\u0443\u0436\u043d\u043e "
+    "\u043f\u043e\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043d\u0438\u0435 "
+    "\u0434\u0435\u0439\u0441\u0442\u0432\u0438\u044f \u0438\u043b\u0438 "
+    "\u0441\u0435\u043a\u0440\u0435\u0442, \u043f\u043e\u043f\u0440\u043e\u0441\u0438\u0442\u0435 "
+    "\u0432\u043b\u0430\u0434\u0435\u043b\u044c\u0446\u0430 \u043e\u0442\u043a\u0440\u044b\u0442\u044c "
+    "Codex. \u041d\u043e\u043c\u0435\u0440 \u0434\u043e\u0441\u0442\u0430\u0432\u043a\u0438: {marker}."
+    "\n\n{body}"
+)
+
 ELIGIBLE = """
     FROM inbox AS i JOIN registry AS r USING(thread_id,host_id)
     WHERE r.active=1 AND i.host_id='local' AND i.user_id=? AND i.chat_id=?
@@ -62,12 +90,12 @@ def request(queue, scope, id, thread_id, host_id):
 
 def sent_prompt(marker, body):
     return (
-        "Сообщение владельца из его личного чата Telegram. "
-        "Выполняйте запрос с обычными разрешениями Codex. "
-        "Если нужно обычное уточнение, начните финальный ответ с отдельной строки "
-        f"«{QUESTION_HEADING}» и задайте короткий вопрос с вариантами, если они есть. "
-        "Если нужно подтверждение действия или секрет, попросите владельца открыть Codex. "
-        f"Номер доставки: {marker}.\n\n{body}"
+        "The owner sent this message from their private Telegram chat. "
+        "Handle the request with the usual Codex permissions. "
+        f'If you need clarification, put "{QUESTION_HEADING}" on the first line of your final reply '
+        "and ask a short question with options if available. "
+        "If an action requires approval or a secret, ask the owner to open Codex. "
+        f"The delivery ID is {marker}.\n\n{body}"
     )
 
 
@@ -97,7 +125,8 @@ def claim(queue, scope, id, thread_id, host_id, baseline, *, transport="codex_ap
         if earlier:
             return None
         marker = "TG-CODEX-" + secrets.token_hex(16)
-        proof = {"version": 1, "marker": marker, "baseline": baseline, "transport": transport}
+        proof = {"version": 1, "marker": marker, "baseline": baseline, "transport": transport,
+                 "prompt_variant": _PROMPT_VARIANT}
         if transport == "app_server":
             proof["sender_pid"] = os.getpid()
         if queue.claim(id, proof) is None:
@@ -161,10 +190,10 @@ def warn_uncertain(queue, scope, route):
                 return
             proof["uncertain"] = True
             queue.db.execute("UPDATE inbox SET evidence=? WHERE id=?", (json.dumps(proof), row["id"]))
-            text = (f"Доставка запроса #{row['id']} не подтверждена. Проверьте чат Codex. "
-                    f"Если запроса там нет, /close {row['id']} освободит очередь.")
+            text = (f"Delivery of request #{row['id']} could not be confirmed. Check the Codex chat. "
+                    f"If the request is missing there, use /close {row['id']} to release the queue.")
         else:
-            text = f"Codex принял запрос #{row['id']}. Результат пока не подтверждён. Проверьте чат Codex."
+            text = f"Codex accepted request #{row['id']}. The result is still unconfirmed. Check the Codex chat."
         if not queue.db.execute("SELECT 1 FROM outbox WHERE inbox_id=? AND text=?",
                                 (row["id"], text)).fetchone():
             queue.output(OWNER_ID, text, row["thread_id"], row["host_id"], inbox_id=row["id"])
@@ -229,7 +258,12 @@ def delivery_match(history, thread_id, evidence, body, receipt_turn, *, unique=T
                 SELECT 1 FROM json_tree(i.item_json) WHERE type='text' AND instr(atom,?)>0
             ) ELSE 1 END LIMIT 1
         """, (thread_id, ordinal, evidence["marker"])).fetchone()
-    prompt = sent_prompt(evidence["marker"], body)
+    if "prompt_variant" not in evidence:
+        prompt = _LEGACY_PROMPT.format(heading=_LEGACY_QUESTION_HEADING, marker=evidence["marker"], body=body)
+    elif evidence["prompt_variant"] == _PROMPT_VARIANT:
+        prompt = sent_prompt(evidence["marker"], body)
+    else:
+        return None
     if evidence.get("transport") == "app_server":
         kind = "userMessage"
         condition = """
@@ -272,7 +306,7 @@ def delivery_match(history, thread_id, evidence, body, receipt_turn, *, unique=T
     return matches[0]
 
 
-def turn_reply(history, thread_id, match, marker):
+def turn_reply(history, thread_id, match, marker, *, question_heading):
     expected_user = match["item_id"] if match["item_type"] == "userMessage" else None
     if ((match["first_user_item_id"] or None) != expected_user
             or match["status"] not in ("completed", "inProgress", "failed", "interrupted")):
@@ -325,7 +359,7 @@ def turn_reply(history, thread_id, match, marker):
         choices = decision_text(questions)
         if not choices:
             return None
-        text = choices + "\n\nОтветьте на этот вопрос в чате Codex."
+        text = choices + "\n\nAnswer this question in the Codex chat."
     elif row["item_id"] != match["final_agent_item_id"] or questions not in (None, []):
         return None
 
@@ -340,7 +374,7 @@ def turn_reply(history, thread_id, match, marker):
         return None
     if not decision:
         header, separator, question = text.strip().partition("\n")
-        if header.strip() == QUESTION_HEADING and separator and question.strip():
+        if header.strip() == question_heading and separator and question.strip():
             text, decision = question.strip(), True
     return row["item_id"], text, "pending" if match["status"] == "inProgress" else (
         "clarification" if decision else "completed"
@@ -370,7 +404,8 @@ def resolve_local(queue, history, scope):
             if row["state"] == "claimed" and not evidence.get("uncertain") and orphaned_sender(evidence):
                 warn_uncertain(queue, scope, route)
             continue
-        answer = turn_reply(history, row["thread_id"], match, evidence["marker"])
+        question_heading = QUESTION_HEADING if "prompt_variant" in evidence else _LEGACY_QUESTION_HEADING
+        answer = turn_reply(history, row["thread_id"], match, evidence["marker"], question_heading=question_heading)
         with queue.db:
             queue.db.execute("BEGIN IMMEDIATE")
             active = request(queue, scope, **route)
@@ -396,10 +431,10 @@ def resolve_local(queue, history, scope):
                 item_id, text, kind = answer
                 title = scope[active["thread_id"]]
                 if kind == "unavailable":
-                    text = f"Запрос #{active['id']} завершён. Проверьте результат в чате Codex."
+                    text = f"Request #{active['id']} completed. Check the Codex chat for the result."
                 elif kind in ("failed", "interrupted"):
-                    outcome = "завершился ошибкой" if kind == "failed" else "был прерван"
-                    text = f"⚠️ {safe_title(title)} · Запрос #{active['id']} {outcome}."
+                    outcome = "failed" if kind == "failed" else "was interrupted"
+                    text = f"⚠️ {safe_title(title)} · Request #{active['id']} {outcome}."
                 else:
                     text = format_reply(title, text, decision=kind in ("pending", "clarification"))
                 result["answered"] += queue.reply(

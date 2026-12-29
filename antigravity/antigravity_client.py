@@ -53,8 +53,8 @@ def _is_int(value):
 
 
 def _format_questions(tool_call):
-    """Format verified public ask_question payload items into clean Russian plain text."""
-    fallback = "Откройте Antigravity Desktop, чтобы увидеть вопрос и ответить."
+    """Format verified public ask_question payload items as plain text."""
+    fallback = "Open Antigravity Desktop to review and answer the question."
     if not public_item(tool_call):
         return fallback
     args = tool_call.get("args")
@@ -67,7 +67,7 @@ def _format_questions(tool_call):
                 return fallback
             questions = [questions]
     if not isinstance(questions, list) or not questions:
-        return "Агент задал вопрос в Antigravity Desktop."
+        return "The agent asked a question in Antigravity Desktop."
 
     blocks = []
     multi = len(questions) > 1
@@ -81,7 +81,7 @@ def _format_questions(tool_call):
             return fallback
         prompt = item.get("question") or item.get("prompt") or item.get("text") or ""
         prompt = str(prompt).strip()
-        header = f"{idx}. {prompt}" if (multi and prompt) else (prompt or f"Вопрос {idx}")
+        header = f"{idx}. {prompt}" if (multi and prompt) else (prompt or f"Question {idx}")
         lines = [header]
         options = item.get("options") or []
         if isinstance(options, list):
@@ -98,10 +98,10 @@ def _format_questions(tool_call):
 
     body = "\n\n".join(block for block in blocks if block.strip())
     if not body:
-        body = "Агент задал вопрос в Antigravity Desktop."
+        body = "The agent asked a question in Antigravity Desktop."
     return (
         f"{body}\n\n"
-        "Ответьте на вопрос в Antigravity Desktop — после ответа продолжение придёт сюда."
+        "Answer the question in Antigravity Desktop. Updates will resume here after you answer."
     )
 
 
@@ -241,7 +241,7 @@ class AntigravityClient:
                 sidecar_ids.add(proj_id)
                 continue
             raw_name = data.get("name")
-            name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else "Проект Antigravity"
+            name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else "Antigravity project"
             folders = []
             project_resources = data.get("projectResources")
             resources = (
@@ -283,10 +283,10 @@ class AntigravityClient:
 
         raw_project_id = metadata.get("projectId")
         project_id = raw_project_id.strip() if isinstance(raw_project_id, str) else ""
-        project_name = project_names.get(project_id, "Без проекта") if project_id else "Без проекта"
+        project_name = project_names.get(project_id, "No project") if project_id else "No project"
 
         raw_title = annotations.get("title") if isinstance(annotations.get("title"), str) else ""
-        title = raw_title.strip() or "Чат Antigravity"
+        title = raw_title.strip() or "Antigravity chat"
 
         raw_parent_id = metadata.get("parentConversationId")
         parent_conversation_id = raw_parent_id.strip() if isinstance(raw_parent_id, str) else ""

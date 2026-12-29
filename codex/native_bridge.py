@@ -16,15 +16,15 @@ from telegram_transport import BOT_USERNAME, OWNER_ID, Telegram, TelegramConflic
 
 LOCK = Path.home() / ".local/state/codex-telegram-bridge/bridge.lock"
 HELP = (
-    "/chats — выбрать чат проекта Codex\n"
-    "/chat — показать выбранный чат\n"
-    "/status — состояние последних запросов\n"
-    "/close N — закрыть запрос с неподтверждённой доставкой после проверки чата Codex\n"
-    "/help — помощь\n\n"
-    "Обычное текстовое сообщение отправится в выбранный чат. "
-    "Чтобы продолжить в другом чате, ответьте на сообщение бота из этого чата. "
-    "Если чат занят, запрос останется в очереди. "
-    "Подтверждения действий и ввод в окнах Codex доступны в приложении."
+    "/chats — Choose a Codex project chat\n"
+    "/chat — Show the selected chat\n"
+    "/status — Show the status of recent requests\n"
+    "/close N — Close a request with unconfirmed delivery after checking the Codex chat\n"
+    "/help — Show this help\n\n"
+    "Plain text goes to the selected chat. "
+    "To continue in another chat, reply to a bot message from that chat. "
+    "If the chat is busy, the request stays queued. "
+    "Approve actions and respond to app prompts in Codex."
 )
 PAGE_SIZE = 8
 FORWARD_FIELDS = {"forward_origin", "forward_date", "forward_from", "forward_from_chat",
@@ -71,7 +71,7 @@ class Bridge:
                 if self.eligible(row)]
         count = len(rows)
         if not count:
-            self.queue.output(OWNER_ID, "Список чатов ещё обновляется. Попробуйте /chats позже.")
+            self.queue.output(OWNER_ID, "The chat list is still updating. Try /chats again later.")
             return
         page = min(page, (count - 1) // PAGE_SIZE)
         rows = rows[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
@@ -84,15 +84,15 @@ class Bridge:
             navigation.append({"text": "→", "callback_data": f"page:{page + 1}"})
         if navigation:
             buttons.append(navigation)
-        self.queue.output(OWNER_ID, "Выберите чат Codex", markup={"inline_keyboard": buttons})
+        self.queue.output(OWNER_ID, "Choose a Codex chat", markup={"inline_keyboard": buttons})
 
     def select(self, route):
         row = self.route(route)
         if row is None:
-            self.queue.output(OWNER_ID, "Чат недоступен. Откройте /chats.")
+            self.queue.output(OWNER_ID, "This chat is unavailable. Try /chats.")
             return
         self.queue.set_setting("selected", route)
-        self.queue.output(OWNER_ID, f"Чат Codex: {safe_title(row['title'])}", row["thread_id"], row["host_id"])
+        self.queue.output(OWNER_ID, f"Codex chat · {safe_title(row['title'])}", row["thread_id"], row["host_id"])
 
     def message(self, message):
         if (not self.current_message(message)
@@ -114,7 +114,7 @@ class Bridge:
                 self.select(arg.strip())
             elif command == "/chat":
                 row = self.route(self.queue.setting("selected"))
-                text = f"Чат Codex: {safe_title(row['title'])}" if row else "Выберите чат через /chats."
+                text = f"Codex chat · {safe_title(row['title'])}" if row else "Use /chats to choose a chat."
                 self.queue.output(OWNER_ID, text, row["thread_id"] if row else None,
                                   row["host_id"] if row else None)
             elif command == "/status":
@@ -123,30 +123,30 @@ class Bridge:
                            CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.uncertain') END AS uncertain
                     FROM inbox WHERE user_id=? AND chat_id=? ORDER BY id DESC
                 """, (OWNER_ID, OWNER_ID))
-                labels = {"new": "в очереди", "claimed": "подтверждение отправки ожидается",
-                          "delivered": "ожидается ответ", "answered": "ответ подготовлен",
-                          "stale": "чат недоступен", "closed": "закрыт"}
+                labels = {"new": "queued", "claimed": "awaiting delivery confirmation",
+                          "delivered": "awaiting reply", "answered": "reply ready",
+                          "stale": "chat unavailable", "closed": "closed"}
                 lines = []
                 for row in rows:
                     if self.eligible(row):
-                        label = "доставка не подтверждена" if row["state"] == "claimed" and row["uncertain"] else labels[row["state"]]
+                        label = "delivery unconfirmed" if row["state"] == "claimed" and row["uncertain"] else labels[row["state"]]
                         lines.append(f"{row['id']} — {label}")
                         if len(lines) == 8:
                             break
                 status = "\n".join(lines)
-                self.queue.output(OWNER_ID, status or "Очередь пуста.")
+                self.queue.output(OWNER_ID, status or "The queue is empty.")
             elif command == "/close":
                 number = arg.strip()
                 if self.routes is None or not self.fresh(message):
                     return
                 if not number.isascii() or not number.isdecimal() or len(number) > 18:
-                    self.queue.output(OWNER_ID, "Укажите номер запроса, например /close 12.")
+                    self.queue.output(OWNER_ID, "Include the request number. For example, /close 12.")
                     return
                 try:
                     closed = close_uncertain(self.queue, self.routes, int(number), self.history)
                 except (OSError, sqlite3.Error, ValueError):
                     closed = False
-                text = f"Запрос #{int(number)} закрыт." if closed else "Сейчас закрыть этот запрос через Telegram нельзя."
+                text = f"Request #{int(number)} is closed." if closed else "This request cannot be closed through Telegram right now."
                 self.queue.output(OWNER_ID, text)
             else:
                 self.queue.output(OWNER_ID, HELP)
@@ -172,7 +172,7 @@ class Bridge:
         else:
             row = self.route(self.queue.setting("selected"))
         if row is None:
-            self.queue.output(OWNER_ID, "Выберите доступный чат через /chats.")
+            self.queue.output(OWNER_ID, "Use /chats to choose an available chat.")
             return
         request = self.queue.db.execute("""
             INSERT OR IGNORE INTO inbox(user_id,chat_id,telegram_message_id,thread_id,host_id,text)
@@ -180,7 +180,7 @@ class Bridge:
         """, (OWNER_ID, OWNER_ID, message_id, row["thread_id"], row["host_id"], body)).fetchone()
         if request is not None:
             title = safe_title(row["title"])
-            self.queue.output(OWNER_ID, f"Принял #{request['id']} · {title}",
+            self.queue.output(OWNER_ID, f"Received #{request['id']} · {title}",
                               row["thread_id"], row["host_id"], inbox_id=request["id"])
 
     def apply(self, update):

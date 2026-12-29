@@ -1,27 +1,25 @@
 #!/usr/bin/env python3
-"""Хук Claude Code -> Telegram, когда пользователя нет за компьютером.
+"""Claude Code to Telegram hook for when the user is away from the computer.
 
-Один файл на три события (различаются по hook_event_name):
-  * PreToolUse / AskUserQuestion — вопрос уходит кнопками в Telegram, ответ
-    возвращается в Claude Code;
-  * Stop — итоговое сообщение Claude за ход дублируется в Telegram (в одну сторону);
-  * Notification — уведомление Claude Code дублируется в Telegram (в одну сторону).
+One file handles three events, distinguished by hook_event_name.
+  * PreToolUse / AskUserQuestion sends a question with Telegram buttons and
+    returns the answer to Claude Code.
+  * Stop mirrors Claude's final message for the turn to Telegram.
+  * Notification mirrors Claude Code notifications to Telegram.
 
-«Нет за компьютером» — это одно из двух:
-  * forced: включён вручную режим «я отошёл» (ccask_away.py on) и срок не истёк;
-  * auto:   клавиатуру и мышь не трогали auto_away_idle_min минут (по умолчанию 30;
-            0 — авто выключено; время простоя берётся у macOS через ioreg).
-Иначе хук молча выходит, и всё идёт в терминал, как будто хука нет.
+The user is away in either of two cases.
+  * forced: the user enabled away mode with ccask_away.py on and it has not expired.
+  * auto: keyboard and mouse have been idle for auto_away_idle_min minutes
+    (default 30). Zero disables auto mode. macOS idle time comes from ioreg.
+Otherwise the hook exits silently and the terminal handles the event.
 
-В режиме auto хук, пока ждёт ответа, следит за простоем: вернулся за компьютер —
-вопрос сразу уходит в терминал. В режиме forced не следит: сказал «отошёл» — значит отошёл.
+In auto mode the hook monitors idle time while waiting and returns the question
+to the terminal if the user comes back. Forced mode does not monitor idle time.
 
-Хук так же молча уступает терминалу, если:
-  * конфиг отсутствует или не заполнен;
-  * очередь к боту не подошла до конца отведённого времени;
-  * Telegram недоступен или ответа не было до конца отведённого времени.
+The hook also yields to the terminal if the config is missing or incomplete,
+the bot queue times out, Telegram is unavailable, or no answer arrives in time.
 
-Любая ошибка — тихий выход с кодом 0. Сломать сессию хук не может.
+Any error exits silently with status 0 so the hook cannot break the session.
 """
 
 import fcntl
@@ -42,31 +40,31 @@ LOCK = pathlib.Path.home() / ".claude" / "hooks" / ".ccask.lock"
 AWAY = pathlib.Path.home() / ".claude" / "hooks" / ".ccask-away"
 API = "https://telegram.invalid/bot{token}/{method}"  # Offline compatibility fixture.
 IOREG = "/usr/sbin/ioreg"
-POLL_CHUNK = 25          # секунд на один long-poll к Telegram
-AUTO_POLL_CHUNK = 10     # то же в режиме auto: чтобы быстро заметить возвращение
-BUTTON_LIMIT = 40        # максимум символов на подписи кнопки
-AUTO_IDLE_MIN = 30       # минут простоя по умолчанию (auto_away_idle_min)
-RETURN_IDLE_SEC = 60     # простой меньше этого — вернулся за компьютер
-MIRROR_TIMEOUT = 10      # секунд на отправку зеркального сообщения
-TG_LIMIT = 4096          # максимум символов в сообщении Telegram (считает в UTF-16)
-ELLIPSIS = "…"           # ставится в конце обрезанного сообщения
-TRANSCRIPT_TAIL = 200 * 1024   # сколько байт с конца транскрипта читать
+POLL_CHUNK = 25          # Seconds per Telegram long poll
+AUTO_POLL_CHUNK = 10     # Same in auto mode to detect the user's return quickly
+BUTTON_LIMIT = 40        # Maximum characters in a button label
+AUTO_IDLE_MIN = 30       # Default idle minutes (auto_away_idle_min)
+RETURN_IDLE_SEC = 60     # A shorter idle time means the user returned
+MIRROR_TIMEOUT = 10      # Seconds to send the mirrored message
+TG_LIMIT = 4096          # Telegram message limit in UTF-16 units
+ELLIPSIS = "…"           # Appended to truncated messages
+TRANSCRIPT_TAIL = 200 * 1024   # Bytes to read from the end of the transcript
 
 FORCED = "forced"
 AUTO = "auto"
 
 
 def bail():
-    """Отдать вопрос терминалу."""
+    """Return the question to the terminal."""
     sys.exit(0)
 
 
 class Returned(Exception):
-    """Пользователь вернулся за компьютер, пока хук ждал."""
+    """The user returned to the computer while the hook waited."""
 
 
 def idle_seconds():
-    """Сколько секунд не трогали клавиатуру и мышь (macOS). None — узнать не удалось."""
+    """Seconds since keyboard or mouse activity on macOS, or None if unavailable."""
     try:
         out = subprocess.run(
             [IOREG, "-c", "IOHIDSystem"],
@@ -79,7 +77,7 @@ def idle_seconds():
 
 
 def auto_threshold_sec(cfg):
-    """Порог простоя для режима auto в секундах; 0 — авто выключено."""
+    """Idle threshold for auto mode in seconds. Zero disables auto mode."""
     try:
         minutes = float(cfg.get("auto_away_idle_min", AUTO_IDLE_MIN))
     except Exception:
@@ -88,7 +86,7 @@ def auto_threshold_sec(cfg):
 
 
 def forced_away():
-    """True, если пользователь сказал, что отошёл, и срок ещё не истёк."""
+    """Return True if the user marked themselves away and the period has not expired."""
     try:
         until = float(AWAY.read_text().strip())
     except Exception:
@@ -100,7 +98,7 @@ def forced_away():
 
 
 def away_state(cfg):
-    """FORCED, AUTO или None (за компьютером)."""
+    """FORCED, AUTO, or None (at the computer)."""
     if forced_away():
         return FORCED
     threshold = auto_threshold_sec(cfg)
@@ -112,7 +110,7 @@ def away_state(cfg):
 
 
 def came_back():
-    """True, если клавиатуру или мышь только что трогали."""
+    """Return True if the keyboard or mouse was recently used."""
     idle = idle_seconds()
     return idle is not None and idle < RETURN_IDLE_SEC
 
@@ -122,7 +120,7 @@ def never():
 
 
 def wait_for_lock(fd, deadline, should_abort=never):
-    """Ждёт своей очереди к боту: говорить с ним может только один хук за раз."""
+    """Wait for the bot: only one hook may use it at a time."""
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -134,7 +132,7 @@ def wait_for_lock(fd, deadline, should_abort=never):
 
 
 def clip(text, limit=TG_LIMIT):
-    """Обрезать под лимит Telegram: начало остаётся, в конце «…»."""
+    """Trim to the Telegram limit, retaining the beginning and appending “…”."""
     raw = text.encode("utf-16-le", errors="surrogatepass")
     if len(raw) <= limit * 2:
         return text
@@ -182,7 +180,7 @@ class Bot:
             pass
 
     def drain(self):
-        """Пропустить всё, что накопилось до запуска, чтобы не поймать старый тап."""
+        """Drain updates accumulated before startup to avoid handling an old tap."""
         try:
             res = self.call("getUpdates", {"offset": -1, "timeout": 0}, 20)["result"]
             if res:
@@ -191,9 +189,9 @@ class Bot:
             pass
 
     def poll(self, deadline, should_abort=never):
-        """Отдаёт апдейты из нашего чата, пока не истечёт дедлайн.
+        """Yield updates from our chat until the deadline.
 
-        Перед каждым заходом спрашивает should_abort(); если да — бросает Returned.
+        Before each poll, call should_abort() and raise Returned if it is true.
         """
         while time.time() < deadline:
             if should_abort():
@@ -215,12 +213,12 @@ class Bot:
                     or {}
                 )
                 if str(chat.get("id")) != str(self.chat_id):
-                    continue          # чужой чат — игнорируем молча
+                    continue          # Silently ignore another chat
                 yield upd
 
 
 def render(question, chosen, project):
-    """Текст сообщения с вопросом и списком вариантов."""
+    """Message text containing the question and options."""
     lines = [f"📁 {project}", ""] if project else []
     if question.get("header"):
         lines.append(f"❓ {question['header']}")
@@ -233,8 +231,8 @@ def render(question, chosen, project):
             lines.append(f"   {opt['description']}")
     lines.append("")
     if question.get("multiSelect"):
-        lines.append("Можно отметить несколько и нажать «Готово».")
-    lines.append("✍️ Или не выбирай из этих — напиши свой вариант ответом на сообщение.")
+        lines.append('Select multiple options and tap Done.')
+    lines.append('✍️ Or reply to this message with your own answer.')
     return "\n".join(lines)
 
 
@@ -248,12 +246,12 @@ def keyboard_for(question, nonce, chosen):
             label = ("☑ " if i in chosen else "☐ ") + label
         rows.append([{"text": label, "callback_data": f"{nonce}:{i}"}])
     if question.get("multiSelect"):
-        rows.append([{"text": "✅ Готово", "callback_data": f"{nonce}:done"}])
+        rows.append([{"text": '✅ Done', "callback_data": f"{nonce}:done"}])
     return rows
 
 
 def ask(bot, question, deadline, project, should_abort=never):
-    """Задать один вопрос. Возвращает строку-ответ или None, если не дождались."""
+    """Ask one question and return the answer string, or None on timeout."""
     nonce = os.urandom(4).hex()
     chosen = set()
     options = question["options"]
@@ -277,7 +275,7 @@ def ask(bot, question, deadline, project, should_abort=never):
             data = cq.get("data", "")
             bot.ack(cq["id"])
             if not data.startswith(nonce + ":"):
-                continue                    # тап по чужому или старому вопросу
+                continue                    # Tap on another user's or an old question
             key = data.split(":", 1)[1]
 
             if key == "done":
@@ -291,21 +289,21 @@ def ask(bot, question, deadline, project, should_abort=never):
             chosen.symmetric_difference_update({idx})
             bot.edit(msg_id, render(question, chosen, project), keyboard_for(question, nonce, chosen))
     except Returned:
-        bot.edit(msg_id, f"{question['question']}\n\n⌨️ Ты вернулся за компьютер — вопрос ушёл в терминал.")
+        bot.edit(msg_id, f"{question['question']}\n\n⌨️ Question moved to the terminal.")
         return None
 
-    bot.edit(msg_id, f"{question['question']}\n\n⌛️ Время вышло — вопрос ушёл в терминал.")
+    bot.edit(msg_id, f"{question['question']}\n\n⌛️ Timed out. Question moved to the terminal.")
     return None
 
 
 def answer_questions(bot, questions, project, wait, should_abort):
-    """PreToolUse: задать вопросы в Telegram и вернуть ответы в Claude Code."""
+    """PreToolUse: ask questions in Telegram and return answers to Claude Code."""
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     lock_fd = os.open(str(LOCK), os.O_CREAT | os.O_RDWR, 0o600)
     if not wait_for_lock(lock_fd, time.time() + wait, should_abort):
-        bail()                          # очередь так и не подошла (или вернулся)
+        bail()                          # Never reached the front of the queue (or the user returned)
 
-    # свой час начинается, когда подошла очередь, а не когда встали в неё
+    # The timeout starts when the hook reaches the front of the queue
     deadline = time.time() + wait
 
     bot.drain()
@@ -314,7 +312,7 @@ def answer_questions(bot, questions, project, wait, should_abort):
     for question in questions:
         answer = ask(bot, question, deadline, project, should_abort)
         if answer is None:
-            bail()                      # не дождались — весь вопрос в терминал
+            bail()                      # Timed out, so move the entire question to the terminal
         answers[question["question"]] = answer
 
     print(json.dumps({
@@ -327,7 +325,7 @@ def answer_questions(bot, questions, project, wait, should_abort):
 
 
 def block_text(content):
-    """Текст из message.content: это либо строка, либо список блоков."""
+    """Extract text from message.content, which may be a string or a list of blocks."""
     if isinstance(content, str):
         return content.strip()
     if not isinstance(content, list):
@@ -339,7 +337,7 @@ def block_text(content):
 
 
 def last_assistant_text(path):
-    """Последний текст Claude за текущий ход из транскрипта (JSONL). '' — не нашли."""
+    """Last Claude text in the current turn from the JSONL transcript, or an empty string if absent."""
     try:
         with open(path, "rb") as f:
             f.seek(0, os.SEEK_END)
@@ -350,20 +348,20 @@ def last_assistant_text(path):
     except Exception:
         return ""
     if start > 0:
-        lines = lines[1:]               # первая строка хвоста почти наверняка обрезана
+        lines = lines[1:]               # The first line of the tail is likely truncated
     for line in reversed(lines):
         try:
             rec = json.loads(line)
             if not isinstance(rec, dict) or rec.get("isSidechain"):
-                continue                # служебное или реплики субагента
+                continue                # Metadata or subagent messages
             kind = rec.get("type")
             text = block_text((rec.get("message") or {}).get("content"))
         except Exception:
-            continue                    # битая строка — пропускаем
+            continue                    # Skip the malformed line
         if kind == "assistant" and text:
             return text
         if kind == "user" and text:
-            return ""                   # дошли до реплики пользователя — в этом ходе текста не было
+            return ""                   # Reached the user message, so this turn had no text
     return ""
 
 
@@ -372,7 +370,7 @@ def with_header(project, body):
 
 
 def mirror(bot, text):
-    """Одностороннее зеркало: только sendMessage, без очереди и без ожидания."""
+    """One-way mirror: sendMessage only, with no queue or waiting."""
     bot.send(clip(text), timeout=MIRROR_TIMEOUT)
 
 
@@ -385,7 +383,7 @@ def main():
         bail()
     kind = event.get("hook_event_name") or ("PreToolUse" if "tool_name" in event else "")
 
-    # дешёвые проверки — до чтения конфига и запуска ioreg
+    # Cheap checks precede config loading and ioreg
     questions = []
     if kind == "PreToolUse":
         if event.get("tool_name") != "AskUserQuestion":
@@ -395,9 +393,9 @@ def main():
             bail()
     elif kind == "Notification":
         if event.get("notification_type") == "idle_prompt":
-            bail()                      # то же самое уже прислал Stop
+            bail()                      # Stop already sent the same message
     elif kind != "Stop":
-        bail()                          # незнакомое событие
+        bail()                          # Unknown event
 
     try:
         cfg = json.loads(CONFIG.read_text())
@@ -410,12 +408,12 @@ def main():
 
     mode = away_state(cfg)
     if not mode:
-        bail()                          # за компьютером — всё в терминале
+        bail()                          # At the computer, so use the terminal
 
     project = os.path.basename(str(event.get("cwd") or "").rstrip("/"))
 
     if kind == "PreToolUse":
-        auto = mode == AUTO             # сам сказал «отошёл» — за простоем не следим
+        auto = mode == AUTO             # Forced away mode does not monitor idle time
         bot = Bot(token, chat_id, AUTO_POLL_CHUNK if auto else POLL_CHUNK)
         answer_questions(bot, questions, project, cfg.get("wait_timeout_sec", 3600),
                          came_back if auto else never)

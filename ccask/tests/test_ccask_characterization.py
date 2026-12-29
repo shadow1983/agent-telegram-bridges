@@ -1,6 +1,6 @@
-"""Характеризационные тесты ccask.py: фиксируют его поведение как есть.
+"""Characterization tests for the current behavior of ccask.py.
 
-ccask.py запускается целиком через runpy (как хук), API подменён.
+Run the complete script through runpy as a hook with a fake API.
 """
 
 import contextlib
@@ -18,15 +18,15 @@ from fake_telegram import PROJECT, TelegramTestCase
 
 CCASK = str(PROJECT / "ccask.py")
 
-QUESTION = {"question": "Какой вариант?", "header": "Выбор",
-            "options": [{"label": "Первый", "description": "раз"}, {"label": "Второй"}]}
+QUESTION = {"question": 'Which option?', "header": 'Choice',
+            "options": [{"label": 'First', "description": 'one'}, {"label": 'Second'}]}
 
 
 def run_ccask(event, script=None):
-    """Запустить ccask.py как хук. Возвращает (stdout, код выхода).
+    """Run ccask.py as a hook and return (stdout, exit code).
 
-    Настоящий хук — отдельный процесс, и его лок снимается при выходе. Здесь он
-    работает внутри теста, поэтому открытые им дескрипторы лока закрываем сами.
+    A real hook releases its lock on process exit. Here it runs inside the test,
+    so close the lock descriptors it opened ourselves.
     """
     out = io.StringIO()
     code = 0
@@ -76,8 +76,8 @@ class CcaskCharacterization(TelegramTestCase):
 
     def test_button_answer(self):
         self.go_away()
-        self.tg.add_callback("stale:0")          # старый тап до запуска — пропускается
-        self.tg.add_message("старый текст")      # и это тоже (drain)
+        self.tg.add_callback("stale:0")          # Skip the tap from before startup
+        self.tg.add_message('old text')      # Drain this too
 
         def tap(p):
             if "reply_markup" in p and p["reply_markup"]["inline_keyboard"]:
@@ -93,35 +93,35 @@ class CcaskCharacterization(TelegramTestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out), {"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "allow",
-            "updatedInput": {"answers": {"Какой вариант?": "Второй"}}}})
+            "updatedInput": {"answers": {'Which option?': 'Second'}}}})
         sent = self.tg.sent[0]
-        self.assertTrue(sent["text"].startswith("❓ myproj · Нужен ответ\n\nВыбор\n\nКакой вариант?"))
-        self.assertIn("«Ответить»", sent["text"])
+        self.assertTrue(sent["text"].startswith('❓ myproj · Reply needed\n\nChoice\n\nWhich option?'))
+        self.assertIn('Use Reply on this message', sent["text"])
         self.assertEqual(sent["chat_id"], "42")
         self.assertEqual(self.tg.calls[0], ("getUpdates", {"offset": -1, "timeout": 0}))
         self.assertIn("answerCallbackQuery", self.tg.methods())
 
     def test_free_text_answer(self):
         self.go_away()
-        self.tg.on_send = lambda p: self.tg.add_message("свой вариант", reply_to=self.tg.last_sent_message_id) \
+        self.tg.on_send = lambda p: self.tg.add_message('my own option', reply_to=self.tg.last_sent_message_id) \
             if "reply_markup" in p else None
         out, _ = run_ccask(ask_event([QUESTION]))
         self.outputs.append(out)
         self.assertEqual(json.loads(out)["hookSpecificOutput"]["updatedInput"]["answers"],
-                         {"Какой вариант?": "свой вариант"})
+                         {'Which option?': 'my own option'})
 
     def test_other_chat_ignored(self):
         self.go_away()
 
         def script(p):
             if "reply_markup" in p:
-                self.tg.add_message("чужой", chat_id=777, reply_to=self.tg.last_sent_message_id)
+                self.tg.add_message('other', chat_id=777, reply_to=self.tg.last_sent_message_id)
                 self.tg.add_callback(nonce_of(p) + ":0")
         self.tg.on_send = script
         out, _ = run_ccask(ask_event([QUESTION]))
         self.outputs.append(out)
         self.assertEqual(json.loads(out)["hookSpecificOutput"]["updatedInput"]["answers"],
-                         {"Какой вариант?": "Первый"})
+                         {'Which option?': 'First'})
 
     def test_nonowner_in_matching_chat_cannot_answer_or_receive_ack(self):
         self.go_away()
@@ -139,7 +139,7 @@ class CcaskCharacterization(TelegramTestCase):
         seen.write_text(json.dumps({"test-project": time.time()}))
         out, _ = run_ccask(ask_event([QUESTION]))
         self.assertEqual(json.loads(out)["hookSpecificOutput"]["updatedInput"]["answers"],
-                         {"Какой вариант?": "Второй"})
+                         {'Which option?': 'Second'})
         self.assertEqual(len(self.tg.payloads("answerCallbackQuery")), 1)
         self.assertEqual(list(seen.with_name("spool").glob("*.json")), [])
 
@@ -155,7 +155,7 @@ class CcaskCharacterization(TelegramTestCase):
         out, _ = run_ccask(event)
         self.outputs.append(out)
         self.assertEqual(json.loads(out)["hookSpecificOutput"]["updatedInput"]["answers"],
-                         {"Какой вариант?": "Первый"})
+                         {'Which option?': 'First'})
 
     def test_malformed_drain_falls_back_without_sending(self):
         self.go_away()
@@ -166,10 +166,10 @@ class CcaskCharacterization(TelegramTestCase):
     def test_stop_mirror(self):
         self.go_away()
         out, code = run_ccask({"hook_event_name": "Stop", "cwd": "/x/p",
-                               "last_assistant_message": "готово"})
+                               "last_assistant_message": 'done'})
         self.outputs.append(out)
         self.assertEqual((out, code), ("", 0))
-        self.assertEqual(self.tg.sent, [{"chat_id": "42", "text": "✅ p · Готово\n\nготово"}])
+        self.assertEqual(self.tg.sent, [{"chat_id": "42", "text": '✅ p · Done\n\ndone'}])
         self.assertEqual(self.tg.methods(), ["sendMessage"])
 
 

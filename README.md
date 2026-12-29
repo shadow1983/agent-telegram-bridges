@@ -1,22 +1,34 @@
-# Telegram-мосты для локальных агентов на Mac
+# Telegram bridges for local agents on Mac
 
-Мосты связывают личные чаты Telegram с Codex Desktop, Claude Code и Antigravity Desktop на вашем Mac. Можно установить все три или только выбранные. Каждый мост требует отдельного нового бота и работает под вашей учётной записью macOS.
+Connect private Telegram chats to Codex Desktop, Claude Code, and Antigravity Desktop on your Mac. Install any combination of the three. Each bridge runs under your macOS account and needs its own new bot.
 
-## Быстрый путь
+## Get started with an agent
 
-Откройте [готовую инструкцию для агента](AGENT_PROMPT.md), скопируйте её целиком в своего локального агента и укажите нужные мосты. Инструкция включает скачивание репозитория по HTTPS и работает до его клонирования. `gh` и SSH не нужны. При сопряжении вводите токены самостоятельно в локальном Terminal.
+Open the [setup prompt](AGENT_PROMPT.md), paste it into your local agent, and choose your bridges. The prompt includes the HTTPS clone step and works before you download this repository. Enter bot tokens yourself in a separate local Terminal.
 
-## Подготовка
+## What each bridge supports
 
-- Войдите в графический сеанс macOS. Нужен стабильный абсолютный путь к исполняемому Python 3.12 или новее, доступный и после перезагрузки. Проверьте `python3 --version` и `command -v python3`. Команды ниже используют `python3`, который должен указывать на эту стабильную установку. Если это не так, используйте её абсолютный путь вместо `python3`. Установка не требует pip, sudo или отдельного сервера.
-- Установите и запустите выбранные приложения под своей учётной записью. Для Codex Desktop откройте проект в боковой панели и завершите задачу в его чате. Нужны совместимые локальные базы Desktop и входящий в приложение CLI. Версии приложений и их внутренние схемы могут измениться.
-- Для Claude нужен доступный через PATH `claude`, поддержка пользовательских плагинов и модулей hooks в Claude Code. После установки откройте сессии заново, чтобы загрузить плагин.
-- Для Antigravity нужен Antigravity Desktop с поддержкой sidecar. После установки или остановки перезапустите Desktop и подтвердите разрешение sidecar, если приложение его запросит.
-- Это независимые мосты, использующие внутренние интерфейсы приложений. Совместимость после обновлений не гарантируется.
+| Bridge | Commands and routing | Notifications and limits |
+| --- | --- | --- |
+| Codex Desktop | `/chats`, `/chat`, `/status`, `/close N`. Text goes to the selected chat. Reply to a bot message to route text to its original chat. | Covers eligible sidebar chats for one account without a periodic timer. Action approvals and input in application dialogs remain in the app. Use `/close N` to close a request with unconfirmed delivery after checking the Codex chat. |
+| Claude Code | `/sessions`, `/session`, `/status`, `/notify on` and `/notify off`. Select a session or address a project. Reply routes to the original session. | Notifications can still be sent while you are away even with `/notify off`. For AskUserQuestion, reply directly to the question message with a free-form answer, or choose an answer using its buttons. Commands wait while Claude is awaiting an answer. |
+| Antigravity Desktop | `/chats`, `/projects`, `/chat`, `/status`, `/notify on` and `/notify off`. Text goes to the selected chat. Reply routes to the original chat. Use `/projects` to start a new chat. | Desktop manages the sidecar process. |
 
-## Установка вручную
+The public bridge interface is in English. Messages from your own sessions remain in their original language. These bridges use internal application interfaces, so application updates may break compatibility.
 
-Скачайте репозиторий и перейдите в него.
+## Before you begin
+
+- Sign in to a macOS desktop session. Keep the Mac awake and online while the bridges are in use.
+- Use a stable installation of Python 3.12 or newer that remains available after a restart. Check `python3 --version` and `command -v python3`. If `python3` is not the stable installation, substitute its absolute path in the commands below. No pip, sudo, or separate server is required.
+- Install and open each selected application under your own account. For Codex Desktop, open a project in the sidebar and complete a task in its chat. Compatible local Desktop databases and the bundled CLI are required. Only one account's eligible sidebar chats are covered, and internal database schemas may change.
+- For Claude Code, make sure `claude` is available on PATH and your version supports user plugins and hook modules. Reopen sessions after installation to load the plugin.
+- For Antigravity, use Desktop with sidecar support. Restart Desktop after installation or stopping and approve the sidecar permission yourself if prompted.
+
+Automatic notifications may include excerpts of final answers and questions from eligible local chats across projects. Incoming Telegram requests can trigger actions with the selected session's permissions. The paired Telegram account owner has access. Consider your project privacy and permissions before enabling a bridge. The bridges do not grant extra permissions. Do not send secrets in Telegram.
+
+## Install manually
+
+Clone over HTTPS and check your system from the repository root.
 
 ```sh
 git clone https://github.com/shadow1983/agent-telegram-bridges.git
@@ -24,28 +36,28 @@ cd agent-telegram-bridges
 python3 -B install.py check
 ```
 
-Без имён команды действуют на все три моста. Для одного добавьте его имя к каждой команде. Например `python3 -B install.py check codex`. Имена могут быть `codex`, `claude` и `antigravity`. Команда `check` проверяет локальные условия установки. Загрузку плагина Claude и запуск модуля Antigravity проверьте после установки. Установщик может отказаться менять существующую неуправляемую установку. Не обходите этот отказ удалением данных.
+Commands without bridge names apply to all three. Add one or more of `codex`, `claude`, and `antigravity` to each command to select bridges. For example, use `python3 -B install.py check codex`. The check covers local installation prerequisites. Verify Claude plugin loading and the Antigravity sidecar after installation. The installer can refuse unmanaged existing installations or incompatible state. Stop and investigate its diagnostic. Preserve your data and respect the check.
 
-После установки в Telegram могут автоматически приходить фрагменты итоговых ответов и вопросы из всех доступных мосту локальных проектов. Входящие сообщения могут запускать действия с правами выбранной сессии. Доступ предоставляется владельцу сопряжённого аккаунта. Проверьте конфиденциальность проектов и свои разрешения. Codex обрабатывает подходящие чаты боковой панели одного аккаунта без периодического таймера. У Claude `/notify off` всё равно позволяет отправку, когда вы отошли. Автоматического подтверждения разрешений нет.
+Create a separate new bot for each selected bridge with `/newbot` in [BotFather](https://t.me/BotFather). Do not press Start for a new bot before the pairing challenge. Never give tokens to an agent or put them in chats, files, command arguments, or shell history.
 
-Для каждого выбранного моста создайте отдельного нового неиспользованного бота через [официальный BotFather](https://t.me/BotFather) командой `/newbot`. Не нажимайте Start у созданного бота заранее. Не передавайте токены агенту и не вставляйте их в чат, файлы, аргументы команд или историю оболочки.
-
-Запустите сопряжение лично в локальном Terminal.
+Run pairing yourself in a local Terminal.
 
 ```sh
 python3 -B install.py pair
 ```
 
-Ввод каждого токена скрыт. Когда установщик покажет одноразовую ссылку, откройте её в личном чате Telegram и нажмите Start с одной и той же учётной записи Telegram для всех выбранных ботов. Не пересылайте ссылку и не отправляйте запрос через другого бота. ID владельца определяется автоматически. При ошибке или истечении срока следуйте диагностике установщика, при необходимости создайте нового бота. Один бот должен обслуживаться только одним poller-процессом. При ошибке Telegram 409 остановитесь и найдите дублирующий процесс, сохранив очереди.
+Token entry is hidden. When the installer displays a one-time link, open it in your private Telegram chat and press Start using the same Telegram account for every selected bot. The installer confirms the owner and determines the ID automatically. Do not forward the link or submit the challenge through another bot. Follow the diagnostic if the challenge expires or fails. A new bot may be needed. Each bot must have only one poller. If Telegram reports 409, stop and find the duplicate process while preserving queues.
+
+Install and inspect the selected bridges.
 
 ```sh
 python3 -B install.py install
 python3 -B install.py status
 ```
 
-`status` для Antigravity показывает состояние конфигурации, а запуск процесса контролирует Desktop.
+Antigravity status reports configuration. Desktop controls its running process. The installer creates managed service plists where needed.
 
-Для одного Codex полный порядок команд выглядит так. Сопряжение выполните лично в Terminal.
+For Codex alone, the complete sequence is below. Run the pairing step yourself in Terminal.
 
 ```sh
 python3 -B install.py check codex
@@ -54,35 +66,29 @@ python3 -B install.py install codex
 python3 -B install.py status codex
 ```
 
-Для работы мостов Mac должен быть включён, не спать и иметь доступ к сети. Установщик создаёт управляемые plist сервисов при установке.
+## Try it
 
-## Проверка работы
+Open a live chat or session in each selected application. In the corresponding private bot chat, send `/help`, select a target, and manually ask “What is 17 + 25?” Check that the request appears in the intended application and the answer, 42, returns to Telegram. If a request has an unknown outcome, inspect the application chat before repeating it.
 
-В каждом выбранном приложении откройте живой чат или сессию. В личном чате соответствующего бота отправьте `/help`, затем выберите цель и вручную отправьте `Сколько будет 17 + 25?`. Убедитесь, что ответ появился в нужном приложении и вернулся в Telegram. Не отправляйте секреты.
+## Stop, update, and recover
 
-- Codex использует `/chats`, `/chat`, `/status` и `/close N`. Обычный текст идёт в выбранный чат, Reply направляет его в исходный чат сообщения бота. Подтверждения действий и ввод в окнах остаются в приложении. Не повторяйте запрос с неизвестным результатом до проверки чата.
-- Claude использует `/sessions`, `/session`, `/status` и `/notify on|off`. Reply возвращает сообщение в исходную сессию. Также доступна адресация по проекту и выбор текущей сессии. Для работы плагина переоткройте сессии. Для свободного ответа на AskUserQuestion используйте Reply именно на сообщение с вопросом или кнопки. Пока Claude ждёт ответа на вопрос, команды откладываются.
-- Antigravity использует `/chats`, `/projects`, `/chat`, `/status` и `/notify on|off`. Обычный текст идёт в выбранный чат, Reply направляет его в исходный чат. Для нового чата доступно меню `/projects`.
-
-## Остановка и обновление
-
-Для остановки выполните команду с именами выбранных мостов или без имён для всех. После остановки Antigravity перезапустите Desktop. Остановка Claude daemon не удаляет hooks и плагин, поэтому hooks могут продолжить отправку.
+Stop the selected bridges by adding their names or omit names to stop all three.
 
 ```sh
 python3 -B install.py stop
 ```
 
-Для загрузки обновлений выполните `stop`, затем `install`.
+Restart Antigravity Desktop after stopping it. Stopping the Claude daemon leaves its hooks and plugin installed, so hooks can still send messages when invoked.
 
-## Данные и восстановление
+Before updating, let outstanding requests and multipart replies finish. This prevents an interrupted reply from being split differently after the update. Back up your data and check compatibility, update the repository, then run `stop`, `install`, and `status` for the selected bridges. Restart Antigravity Desktop. Running `stop` followed by `install` loads updated service code.
 
-Мосты передают текст запросов, ответов и уведомлений через Telegram. Локальные очереди и состояние могут содержать фрагменты переписки и метаданные проектов. Токены Codex и Antigravity хранятся в Keychain, токен Claude — в приватном локальном конфиге. Доступ к Mac и Telegram означает доступ к чувствительным данным. Проверяйте содержимое перед отправкой и учитывайте политику своих проектов.
+Requests, answers, and notifications pass through Telegram. Local queues and state may contain conversation excerpts and project metadata. Codex and Antigravity bot tokens are stored in Keychain. Claude's token is stored in a private local configuration file. Access to your Mac or Telegram can expose sensitive data.
 
-Конфигурация установщика находится в `~/.config/agent-telegram-bridges/`, Claude в `~/.config/ccask/`, Antigravity в `~/.gemini/config/`. При обновлении установщик заменяет управляемые скрипты в `~/.local/share/codex-telegram-bridge/`, `~/.local/share/antigravity-telegram-bridge/`, хуки Claude в `~/.claude/hooks/` и локальную копию его плагина. Конфигурация и очереди сохраняются.
+Installer configuration is in `~/.config/agent-telegram-bridges/`, Claude configuration is in `~/.config/ccask/`, and Antigravity configuration is in `~/.gemini/config/`. Updates replace managed scripts in `~/.local/share/codex-telegram-bridge/` and `~/.local/share/antigravity-telegram-bridge/`, Claude hooks in `~/.claude/hooks/`, and the local plugin copy. Configuration and queues are preserved.
 
-Для обновления сначала сохраните данные и проверьте совместимость. Обновите исходный репозиторий, затем для выбранных мостов выполните `stop`, `install` и `status`. Для Antigravity перезапустите Desktop. Не удаляйте очереди, конфигурацию или историю для устранения ошибки. Если установщик сообщает о несоответствии существующего состояния, остановитесь и восстановите соответствующие файлы из резервной копии или разберите диагностику без публикации секретов.
+Do not delete queues, configuration, or history to resolve an error. If the installer reports a state mismatch, stop and restore the relevant files from backup or investigate its diagnostic without publishing secrets.
 
-Изолированные наборы unit-тестов можно запустить из корня репозитория. Они не заменяют ручную проверку приложений и Telegram.
+Run isolated unit suites from the repository root. These do not replace manual checks in the applications and Telegram.
 
 ```sh
 python3 -B -m unittest discover -s tests
@@ -91,4 +97,4 @@ python3 -B -m unittest discover -s ccask/tests
 python3 -B -m unittest discover -s antigravity
 ```
 
-Если установленный Claude поддерживает проверку плагинов, дополнительно выполните `claude plugin test ccask/mods/ccask-bridge`.
+If your Claude version supports plugin testing, also run `claude plugin test ccask/mods/ccask-bridge`.

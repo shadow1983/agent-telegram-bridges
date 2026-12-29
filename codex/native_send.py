@@ -58,7 +58,7 @@ def activate(queue):
             UPDATE inbox SET state='stale' WHERE state='new' AND id<=? AND user_id=? AND chat_id=?
         """, (floor, OWNER_ID, OWNER_ID)).rowcount
         if stale:
-            queue.output(OWNER_ID, "В очереди были запросы до включения отправки. Новые запросы можно отправить сейчас.")
+            queue.output(OWNER_ID, "The queue contained requests before delivery was enabled. You can send new requests now.")
 
 
 def scope_and_roots(queue_state, codex_state):
@@ -261,10 +261,10 @@ def notice(queue, scope, route, turn_id, *, needs_text):
         queue.db.execute("BEGIN IMMEDIATE")
         if request(queue, scope, **route) is not None:
             if needs_text:
-                body = "Codex остановил запрос, когда понадобился ввод в приложении. Продолжите задачу в чате Codex."
+                body = "Codex stopped the request when it needed input in the app. Continue in the Codex chat."
             else:
-                body = ("Codex остановил запрос до подтверждения. Действие не выполнено. "
-                        "Повторите нужный шаг в чате Codex.")
+                body = ("Codex stopped the request pending approval. The action was not performed. "
+                        "Repeat the step in the Codex chat.")
             text = format_reply(scope[route["thread_id"]], body, decision=True)
             queue.reply(route["id"], text, {"event_id": "native-approval-" + turn_id, "turn_id": turn_id})
 
@@ -275,7 +275,7 @@ def queued_notice(queue, scope, route):
         row = request(queue, scope, **route)
         if row is None or row["state"] != "new":
             return
-        text = f"Запрос #{row['id']} в очереди. Сейчас Codex не смог открыть чат."
+        text = f"Request #{row['id']} is queued. Codex could not open the chat."
         if not queue.db.execute("SELECT 1 FROM outbox WHERE inbox_id=? AND text=?",
                                 (row["id"], text)).fetchone():
             queue.output(OWNER_ID, text, row["thread_id"], row["host_id"], inbox_id=row["id"])

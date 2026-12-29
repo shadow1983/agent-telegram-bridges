@@ -132,7 +132,7 @@ class Queue:
             RETURNING id,chat_id
         """, (host_id, host_id)).fetchall()
         for row in stale:
-            self.output(row["chat_id"], f"Запрос {row['id']} сохранён. Чат недоступен, отправка отменена.")
+            self.output(row["chat_id"], f"Request {row['id']} was saved. Delivery was canceled because the chat is unavailable.")
 
     def output(self, chat_id, text, thread_id=None, host_id=None, markup=None, inbox_id=None):
         return self.db.execute("""

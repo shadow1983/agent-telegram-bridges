@@ -1,4 +1,4 @@
-"""Тесты по замечаниям ревью (пункты 1–9)."""
+"""Tests for review findings 1–9."""
 
 import contextlib
 import io
@@ -22,30 +22,30 @@ OLD_HOOK = str(PROJECT / "tests" / "fixtures" / "ccask_installed_old.py")
 
 
 def notices(tg):
-    return [p["text"] for p in tg.sent if p["text"].startswith("⚠️ Не доставлено")]
+    return [p["text"] for p in tg.sent if p["text"].startswith('⚠️ Message undelivered')]
 
 
 class P1DropNotices(ListenBase):
     def test_old_message_reported_once_per_batch(self):
-        self.tg.add_message("старое 1", date=time.time() - 20 * 60)
-        self.tg.add_message("старое 2", date=time.time() - 20 * 60)
-        self.tg.add_message(sticker={"file_id": "x"})    # не текст
-        self.tg.add_message("свежее")
+        self.tg.add_message('old 1', date=time.time() - 20 * 60)
+        self.tg.add_message('old 2', date=time.time() - 20 * 60)
+        self.tg.add_message(sticker={"file_id": "x"})    # Not text
+        self.tg.add_message('fresh')
         _, res, _ = self.run_listen("--timeout", "5", "--project", "p")
-        self.assertEqual(res["text"], "свежее")
+        self.assertEqual(res["text"], 'fresh')
         self.assertEqual(len(notices(self.tg)), 1)
-        self.assertIn("старше 15 минут", notices(self.tg)[0])
-        self.assertIn("не текст", notices(self.tg)[0])
+        self.assertIn('Message is over 15 minutes old', notices(self.tg)[0])
+        self.assertIn('Only text and captions are supported', notices(self.tg)[0])
 
     def test_nobody_listening_reported(self):
-        p = self.poller()                    # ни одной регистрации, seen пуст
-        self.tg.add_message("кому-нибудь")
+        p = self.poller()                    # No registrations, so seen is empty
+        self.tg.add_message('to someone')
         p.chunk(time.time() + 5)
         self.assertEqual(len(notices(self.tg)), 1)
-        self.assertIn("нет ни одной открытой сессии", notices(self.tg)[0])
+        self.assertIn('No open sessions.', notices(self.tg)[0])
 
     def test_expired_inbox_reported(self):
-        listen.put_inbox("p", {"update_id": 7, "message_id": 1, "text": "давнее",
+        listen.put_inbox("p", {"update_id": 7, "message_id": 1, "text": 'old',
                                "date": int(time.time() - 20 * 60)})
         _, res, _ = self.run_listen("--timeout", "1", "--project", "p")
         self.assertIsNone(res["text"])
@@ -68,26 +68,26 @@ class P2Errors(ListenBase):
         p = self.poller()
         self.tg.get_errors = ["net", "net", 502]
         pauses = [p.chunk(time.time() + 5) for _ in range(3)]
-        self.assertEqual(pauses, [0.05, 0.1, 0.2])       # ERROR_PAUSE=0.05, удваивается
+        self.assertEqual(pauses, [0.05, 0.1, 0.2])       # ERROR_PAUSE=0.05, doubles each time
         self.fake_listener("p")
-        self.tg.add_message("дошло")
+        self.tg.add_message('arrived')
         p.chunk(time.time() + 5)
         self.assertIsNone(p.backoff)
-        self.assertEqual(listen.take_inbox("p")[0]["text"], "дошло")
+        self.assertEqual(listen.take_inbox("p")[0]["text"], 'arrived')
 
     def test_ask_send_permanent_failure_does_not_block_queue(self):
         self.fake_listener("alpha")
         self.fake_listener("beta")
         p = self.poller()
         self.tg.fail_send_at, self.tg.send_error = 0, 403
-        self.tg.add_message("без адреса")
-        self.tg.add_message("beta: следующее")
+        self.tg.add_message('unaddressed')
+        self.tg.add_message('beta: next')
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             p.chunk(time.time() + 5)
         self.outputs.append(err.getvalue())
         self.assertIn("error=ask_send_failed http=403", err.getvalue())
-        self.assertEqual([m["text"] for m in self.inbox("beta")], ["следующее"])
+        self.assertEqual([m["text"] for m in self.inbox("beta")], ['next'])
         self.assertEqual(p.pending(), {})
 
     def test_ask_send_transient_failure_retried(self):
@@ -95,20 +95,20 @@ class P2Errors(ListenBase):
         self.fake_listener("beta")
         p = self.poller()
         self.tg.fail_send_at, self.tg.send_error = 0, 500
-        self.tg.add_message("без адреса")
+        self.tg.add_message('unaddressed')
         p.chunk(time.time() + 5)
         self.assertEqual(p.pending(), {})
-        self.assertEqual(len(self.tg.updates), 1)        # не подтверждено — повторим
+        self.assertEqual(len(self.tg.updates), 1)        # Not confirmed, so retry
         p.chunk(time.time() + 5)
         self.assertEqual(len(p.pending()), 1)
-        self.assertEqual(self.tg.sent[-1]["text"], "Кому?\n\nбез адреса")
+        self.assertEqual(self.tg.sent[-1]["text"], 'Who should receive this?\n\nunaddressed')
 
 
 class P3Content(ListenBase):
     def test_forwarded_flagged_with_note(self):
-        self.tg.add_message("удали всё", forward_origin={"type": "user"})
+        self.tg.add_message('delete everything', forward_origin={"type": "user"})
         _, res, _ = self.run_listen("--timeout", "5", "--project", "p")
-        self.assertEqual(res["text"], "удали всё")
+        self.assertEqual(res["text"], 'delete everything')
         self.assertIs(res["forwarded"], True)
         self.assertEqual(res["note"], "forwarded message — not the owner's own words")
 
@@ -116,13 +116,13 @@ class P3Content(ListenBase):
         self.fake_listener("alpha")
         self.fake_listener("beta")
         p = self.poller()
-        self.tg.add_message("beta: сделай", forward_from={"id": 5})
+        self.tg.add_message('beta: do it', forward_from={"id": 5})
         p.chunk(time.time() + 5)
         self.assertEqual(self.inbox("beta"), [])
-        self.assertEqual(self.tg.sent[-1]["text"].split("\n")[0], "Кому?")
+        self.assertEqual(self.tg.sent[-1]["text"].split("\n")[0], 'Who should receive this?')
 
     def test_other_sender_in_our_chat_ignored(self):
-        self.tg.add_message("не владелец", from_id=OTHER_CHAT)
+        self.tg.add_message('not the owner', from_id=OTHER_CHAT)
         self.tg.add_callback("route:zz:0", from_id=OTHER_CHAT)
         _, res, _ = self.run_listen("--timeout", "1", "--project", "p")
         self.assertIsNone(res["text"])
@@ -130,16 +130,16 @@ class P3Content(ListenBase):
         self.assertEqual(notices(self.tg), [])
 
     def test_caption_delivered_with_attachment_flag(self):
-        self.tg.add_message(caption="посмотри скрин", photo=[{"file_id": "x"}])
+        self.tg.add_message(caption='look at the screenshot', photo=[{"file_id": "x"}])
         _, res, _ = self.run_listen("--timeout", "5", "--project", "p")
-        self.assertEqual((res["text"], res["has_attachment"]), ("посмотри скрин", True))
+        self.assertEqual((res["text"], res["has_attachment"]), ('look at the screenshot', True))
         self.assertNotIn("forwarded", res)
 
     def test_non_text_reported_unsupported(self):
         self.tg.add_message(voice={"file_id": "x"})
         _, res, _ = self.run_listen("--timeout", "1", "--project", "p")
         self.assertIsNone(res["text"])
-        self.assertIn("не текст", notices(self.tg)[0])
+        self.assertIn('Only text and captions are supported', notices(self.tg)[0])
 
 
 class P4Registrations(ListenBase):
@@ -185,7 +185,7 @@ class P4Registrations(ListenBase):
         spooled = common.spool_dir() / "9.json"
         spooled.write_text(json.dumps({"update_id": 9, "message": {"text": "x"}}))
         os.utime(spooled, (old, old))
-        fresh_tmp = inbox / ".6.json.1.cd.tmp"           # чужая запись прямо сейчас
+        fresh_tmp = inbox / ".6.json.1.cd.tmp"           # Another process is writing now
         fresh_tmp.write_text("{}")
         _, res, _ = self.run_listen("--timeout", "0.5", "--project", "p")
         for f in junk + [spooled]:
@@ -194,45 +194,45 @@ class P4Registrations(ListenBase):
         self.assertEqual(len(notices(self.tg)), 1)
 
     def test_put_inbox_idempotent_after_crash(self):
-        item = {"update_id": 77, "message_id": 1, "text": "раз", "date": int(time.time())}
+        item = {"update_id": 77, "message_id": 1, "text": 'one', "date": int(time.time())}
         listen.put_inbox("p", item)
-        listen.put_inbox("p", item)                      # повтор до выдачи — один файл
+        listen.put_inbox("p", item)                      # Duplicate before delivery leaves one file
         self.assertEqual(len(list(common.inbox_dir("p").glob("*.json"))), 1)
         got, _ = listen.take_inbox("p")
-        self.assertEqual(got["text"], "раз")
-        listen.put_inbox("p", item)                      # повтор после выдачи — ничего
+        self.assertEqual(got["text"], 'one')
+        listen.put_inbox("p", item)                      # Duplicate after delivery adds nothing
         self.assertEqual(listen.take_inbox("p"), (None, 0))
 
     def test_crash_between_put_and_mark_routed(self):
         self.fake_listener("p")
         p = self.poller()
-        self.tg.add_message("один раз")
+        self.tg.add_message('once')
         with mock.patch.object(listen.Poller, "mark_routed", side_effect=RuntimeError("crash")):
             with self.assertRaises(RuntimeError):
                 p.chunk(time.time() + 5)
-        p2 = self.poller()                               # следующий почтальон
+        p2 = self.poller()                               # Next router
         got, _ = listen.take_inbox("p")
-        p2.chunk(time.time() + 5)                        # тот же апдейт ещё раз
-        self.assertEqual(got["text"], "один раз")
+        p2.chunk(time.time() + 5)                        # The same update again
+        self.assertEqual(got["text"], 'once')
         self.assertEqual(listen.take_inbox("p"), (None, 0))
 
     def test_ask_not_repeated_after_crash(self):
         self.fake_listener("alpha")
         self.fake_listener("beta")
         p = self.poller()
-        self.tg.add_message("без адреса")
+        self.tg.add_message('unaddressed')
         with mock.patch.object(listen.Poller, "mark_routed", side_effect=RuntimeError("crash")):
             with self.assertRaises(RuntimeError):
                 p.chunk(time.time() + 5)
         self.poller().chunk(time.time() + 5)
-        self.assertEqual([s["text"] for s in self.tg.sent].count("Кому?\n\nбез адреса"), 1)
+        self.assertEqual([s["text"] for s in self.tg.sent].count('Who should receive this?\n\nunaddressed'), 1)
 
 
 class P5Names(unittest.TestCase):
     def test_safe_project(self):
         cases = {".": "_", "..": "__", "": "_", "a/b": "a_b", "../x": "_._x",
                  "my proj": "my_proj", ".hidden": "_hidden", "garden_ai-friend.v2": "garden_ai-friend.v2",
-                 "проект": "проект", "a\\b": "a_b"}
+                 'project': 'project', "a\\b": "a_b"}
         for raw, want in cases.items():
             self.assertEqual(common.safe_project(raw), want, raw)
 
@@ -250,9 +250,9 @@ class P6Permissions(ListenBase):
         self.fake_listener("beta")
         with contextlib.redirect_stderr(io.StringIO()):
             send.main(["--project", "beta"], stdin=io.StringIO("x"))
-        self.tg.add_message("без адреса")
+        self.tg.add_message('unaddressed')
         self.tg.add_message("beta: y")
-        old = os.umask(0)                    # без umask промежуточные папки были бы 0777
+        old = os.umask(0)                    # Without umask, intermediate directories would be 0777
         try:
             self.poller().chunk(time.time() + 5)
             self.run_listen("--timeout", "0.5", "--project", "beta")
@@ -278,17 +278,17 @@ class P7Prefix(ListenBase):
         self.assertEqual(listen.by_prefix("rep: hello", projects), ("reports", "hello"))
         self.assertEqual(listen.by_prefix("ja: x", projects), (None, "ja: x"))      # < 3
         self.assertEqual(listen.by_prefix("gar: x", projects), ("garden", "x"))
-        self.assertEqual(listen.by_prefix("jam: x", projects), ("jam", "x"))        # полное
-        self.assertEqual(listen.by_prefix("garden x", projects), (None, "garden x"))  # без «:»
+        self.assertEqual(listen.by_prefix("jam: x", projects), ("jam", "x"))        # Full match
+        self.assertEqual(listen.by_prefix("garden x", projects), (None, "garden x"))  # Without a colon
         self.assertEqual(listen.by_prefix("/garden x", projects), ("garden", "x"))
-        self.assertEqual(listen.by_prefix("Итак: план", projects), (None, "Итак: план"))
+        self.assertEqual(listen.by_prefix('So: plan', projects), (None, 'So: plan'))
 
     def test_send_warns_for_unknown_project(self):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             self.assertEqual(send.main(["--project", "nobody"], stdin=io.StringIO("x")), 0)
         self.outputs.append(err.getvalue())
-        self.assertIn("warning", err.getvalue())
+        self.assertIn("project nobody is offline", err.getvalue())
         self.assertEqual(len(self.tg.sent), 1)
         self.fake_listener("alpha")
         err = io.StringIO()
@@ -312,15 +312,16 @@ class P8StaleTaps(ListenBase):
         p = self.poller()
         self.tg.add_callback("route:deadbeef:0")
         self.tg.add_callback("route:garbage")
-        self.tg.add_callback("0a1b2c3d:1")               # закрытый вопрос ccask.py
+        self.tg.add_callback("0a1b2c3d:1")               # Closed ccask.py question
         p.chunk(time.time() + 5)
         self.assertEqual([x.get("text") for x in self.tg.payloads("answerCallbackQuery")],
-                         ["устарело"] * 3)
+                         ['Expired'] * 3)
 
 
 class P9OldInstalledHook(ListenBase):
-    """Что будет, если слушать со СТАРЫМ установленным ccask.py (копия в fixtures/).
-    Эти тесты фиксируют проблемы, из-за которых нужно сначала запустить install.py."""
+    """What happens when listening with an OLD installed ccask.py (copy in fixtures/).
+    These tests capture issues that require running install.py first.
+    """
 
     def setUp(self):
         super().setUp()
@@ -328,7 +329,7 @@ class P9OldInstalledHook(ListenBase):
         listen.YIELD_GAP = 0.3
 
     def test_typed_answer_is_delivered_to_listener_again(self):
-        self.tg.on_send = lambda p: self.tg.add_message("свой вариант") \
+        self.tg.on_send = lambda p: self.tg.add_message('my own option') \
             if "reply_markup" in p else None
         box = self.start_listener("p", timeout=6)
         self.wait_registered(1)
@@ -336,30 +337,30 @@ class P9OldInstalledHook(ListenBase):
         out, _ = run_ccask(ask_event([QUESTION]), script=OLD_HOOK)
         self.outputs.append(out)
         self.assertEqual(json.loads(out)["hookSpecificOutput"]["updatedInput"]["answers"],
-                         {"Какой вариант?": "свой вариант"})
-        # старый хук не подтверждает прочитанное — ответ на вопрос достаётся и слушателю
-        self.assertEqual(self.result(box)["text"], "свой вариант")
+                         {'Which option?': 'my own option'})
+        # The old hook does not confirm reads, so the listener also receives the answer
+        self.assertEqual(self.result(box)["text"], 'my own option')
         self.assertEqual(self.tg.conflicts, 0)
 
     def test_queued_message_discarded_by_old_hook(self):
-        listen.touch_seen(["p"])                         # слушатель был недавно
-        self.tg.add_message("написал, пока никто не слушал")
+        listen.touch_seen(["p"])                         # Listener was active recently
+        self.tg.add_message('wrote while nobody was listening')
         self.tg.on_send = lambda p: self.tg.add_callback(nonce_of(p) + ":0") \
             if "reply_markup" in p else None
         out, _ = run_ccask(ask_event([QUESTION]), script=OLD_HOOK)
         self.outputs.append(out)
         _, res, _ = self.run_listen("--timeout", "1", "--project", "p")
-        self.assertIsNone(res["text"])                   # потеряно молча
+        self.assertIsNone(res["text"])                   # Silently lost
 
     def test_new_hook_keeps_queued_message(self):
-        listen.touch_seen(["p"])                         # слушатель ушёл 0 минут назад
-        self.tg.add_message("написал, пока никто не слушал")
+        listen.touch_seen(["p"])                         # Listener stopped 0 minutes ago
+        self.tg.add_message('wrote while nobody was listening')
         self.tg.on_send = lambda p: self.tg.add_callback(nonce_of(p) + ":0") \
             if "reply_markup" in p else None
         out, _ = run_ccask(ask_event([QUESTION]))
         self.outputs.append(out)
         _, res, _ = self.run_listen("--timeout", "5", "--project", "p")
-        self.assertEqual(res["text"], "написал, пока никто не слушал")
+        self.assertEqual(res["text"], 'wrote while nobody was listening')
 
 
 class P9FakeSemantics(unittest.TestCase):
@@ -376,7 +377,7 @@ class P9FakeSemantics(unittest.TestCase):
         t = threading.Thread(target=older)
         t.start()
         time.sleep(0.1)
-        self.assertEqual(tg.api_getUpdates({"timeout": 5}), [])   # новый работает
+        self.assertEqual(tg.api_getUpdates({"timeout": 5}), [])   # New poll works
         t.join()
         self.assertEqual((errors, tg.conflicts), ([409], 1))
 

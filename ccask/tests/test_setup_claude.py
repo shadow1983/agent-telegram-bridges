@@ -314,7 +314,7 @@ class SetupClaude(unittest.TestCase):
 
             key = 's-01234567'
             project = 'token=sample_private'
-            title = 'А' * 90 + ' /private/tmp/sample'
+            title = 'É' * 90 + ' /private/tmp/sample'
             common.write_json(common.sessions_dir() / '01234567.json', {
                 'key': key, 'title': title, 'project': project, 'heartbeat': time.time(),
             })

@@ -276,7 +276,7 @@ class NativeAlertsTests(unittest.TestCase):
         self.run_main("poll")
         self.assertEqual(self.alerts(), [("anchor", "good", "completed", "")])
         texts = [row[0] for row in self.queue.db.execute("SELECT text FROM outbox")]
-        self.assertEqual(texts, ["✅ Desktop project · Готово\n\n" + NOTIFICATION_TEXT["completed"]])
+        self.assertEqual(texts, ["✅ Desktop project · Done\n\n" + NOTIFICATION_TEXT["completed"]])
 
     def test_bounded_recovery_discards_expired_completion(self):
         self.initialize()
@@ -331,7 +331,7 @@ class NativeAlertsTests(unittest.TestCase):
             ("anchor", "pending", "decision", "question-2"),
         ])
         texts = [row[0] for row in self.queue.db.execute("SELECT text FROM outbox")]
-        self.assertEqual(texts, ["❓ Desktop project · Нужен ответ\n\n" + NOTIFICATION_TEXT["decision"]] * 2)
+        self.assertEqual(texts, ["❓ Desktop project · Reply needed\n\n" + NOTIFICATION_TEXT["decision"]] * 2)
 
     def test_telegram_turns_and_uncertain_routes_do_not_duplicate_responses(self):
         self.initialize()
@@ -413,11 +413,11 @@ class NativeAlertsTests(unittest.TestCase):
         self.add_thread("wrong-project", in_sidebar=False, cwd="/projects/anchor", project_id="legacy")
         self.add_thread("same-project", in_sidebar=False, cwd="/projects/anchor", project_id="anchor")
         self.add_thread("other-visible", project_name="New sidebar project")
-        self.queue.registry([self.route("standalone"), self.route("anchor", title="Чат Codex")])
+        self.queue.registry([self.route("standalone"), self.route("anchor", title="Codex chat")])
         old_id = self.queue.db.execute("SELECT route FROM registry WHERE thread_id='anchor'").fetchone()[0]
         for thread in ("standalone", "nested", "other-account", "unknown-owner", "wrong-project",
                        "same-project", "other-visible", "anchor"):
-            self.turn(thread, "result", text="Изменение проверено.")
+            self.turn(thread, "result", text="Change verified.")
         self.run_main("poll")
         self.assertEqual(current_routes(self.queue_path, self.root), self.registered_local())
         self.assertEqual(set(self.registered_local()), {"anchor", "legacy", "same-project", "other-visible"})
@@ -438,11 +438,11 @@ class NativeAlertsTests(unittest.TestCase):
             self.state.execute("UPDATE threads SET name=first_user_message WHERE id='anchor'")
         self.turn("anchor", "old", at_ms=ACTIVATION - 1000, text="OLD RESULT")
         self.turn("anchor", "hidden", text="HIDDEN RESULT", visibility="internal")
-        self.turn("anchor", "completed", text="Проверки прошли. [Изменения](https://github.com/org/repo/pull/12)")
+        self.turn("anchor", "completed", text="Checks passed. [Changes](https://github.com/org/repo/pull/12)")
         self.item("anchor", "completed", "tools", "commandExecution", text="PRIVATE TOOL RESULT")
         self.decision(
             "legacy", "pending", text="UNVERIFIED DECISION PREAMBLE",
-            questions=[{"title": "Запустить сборку?", "options": ["Да", "Позже"],
+            questions=[{"title": "Start the build?", "options": ["Yes", "Later"],
                         "metadata": "PRIVATE OPTION METADATA"}],
         )
         self.add_thread("secret-questions")
@@ -458,9 +458,9 @@ class NativeAlertsTests(unittest.TestCase):
         rows = self.queue.db.execute("SELECT chat_id,text FROM outbox ORDER BY id").fetchall()
         self.assertEqual([row["chat_id"] for row in rows], [OWNER_ID] * 2)
         texts = "\n".join(row["text"] for row in rows)
-        self.assertIn("✅ Desktop project · Готово", texts)
-        self.assertIn("Проверки прошли. Изменения — https://github.com/org/repo/pull/12", texts)
-        self.assertIn("❓ Legacy project · Нужен ответ\n\nЗапустить сборку?\n• Да\n• Позже", texts)
+        self.assertIn("✅ Desktop project · Done", texts)
+        self.assertIn("Checks passed. Changes — https://github.com/org/repo/pull/12", texts)
+        self.assertIn("❓ Legacy project · Reply needed\n\nStart the build?\n• Yes\n• Later", texts)
         for private in ("OLD RESULT", "HIDDEN RESULT", "PRIVATE", "PREAMBLE", "private first prompt"):
             self.assertNotIn(private, texts)
 
