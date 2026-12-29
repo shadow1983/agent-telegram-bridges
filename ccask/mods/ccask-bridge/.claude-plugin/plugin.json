@@ -1,0 +1,6 @@
+{
+  "name": "ccask-bridge",
+  "version": "0.1.1",
+  "description": "Delivers the owner's Telegram messages from the ccask daemon to this session and sends the answers back.",
+  "types": "./types/index.d.ts"
+}

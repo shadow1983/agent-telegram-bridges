@@ -1,0 +1,5 @@
+{
+  "name": "ccask",
+  "owner": { "name": "ccask maintainers" },
+  "plugins": [{ "name": "ccask-bridge", "source": "./mods/ccask-bridge" }]
+}
