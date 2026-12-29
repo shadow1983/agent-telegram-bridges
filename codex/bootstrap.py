@@ -124,6 +124,9 @@ def initialize(state, codex_state):
             # Publish a complete queue before the alerts file marks setup ready.
             with tempfile.TemporaryDirectory(dir=state) as directory:
                 staging = Path(directory)
+                if os.name == "nt":
+                    # Queue creates this child with the bridge's Windows ACL.
+                    staging /= "queue"
                 queue = Queue(staging)
                 with closing(queue.db):
                     activate(queue)

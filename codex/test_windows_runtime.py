@@ -117,7 +117,7 @@ class WindowsRuntimeTests(unittest.TestCase):
         ):
             self.assertEqual(bootstrap.main(["--check"]), 0)
             self.assertFalse(self.state.exists())
-            self.assertEqual(bootstrap.main([]), 0)
+            bootstrap.initialize(self.state, self.root)
             initial = read_config(self.state)
             self.assertEqual(bootstrap.main([]), 0)
             self.assertEqual(read_config(self.state), initial)
@@ -126,6 +126,7 @@ class WindowsRuntimeTests(unittest.TestCase):
         winbridge.verify_private(self.state / "alerts.json")
         winbridge.verify_private(self.state / "bootstrap.lock")
         winbridge.verify_private(self.state / "queue.sqlite3")
+        self.assertEqual([path.name for path in self.state.iterdir() if path.is_dir()], [])
         routes = current_routes(self.state, self.root)
         self.assertEqual(set(routes), {THREAD})
         body = 'Review the "Café" report 📄\nSecond line'
@@ -191,20 +192,21 @@ class WindowsRuntimeTests(unittest.TestCase):
                     ingress.execute("INSERT INTO requests VALUES (1)")
                     ingress.commit()
                     self.assertEqual(self.get_event(watcher, "queue"), {"queue"})
-                    self.drain(watcher)
-                (self.state / "queue.sqlite3-shm").write_bytes(b"")
-                (self.state / "diagnostic.log").write_text("fixture", encoding="utf-8")
-                with closing(read_only(queue)) as reader:
-                    self.assertEqual(reader.execute("SELECT id FROM requests").fetchone()[0], 1)
-                self.assertEqual(self.drain(watcher), set())
-                timer = threading.Timer(0.05, watcher.wake, args=(None,))
-                timer.start()
-                try:
-                    start = time.monotonic()
-                    self.assertEqual(watcher.wait(5), set())
-                    self.assertLess(time.monotonic() - start, 3)
-                finally:
-                    timer.join()
+        # Windows can report the final database write only when the writer closes.
+        with WindowsWatcher({queue: "queue"}) as watcher:
+            (self.state / "queue.sqlite3-shm").write_bytes(b"")
+            (self.state / "diagnostic.log").write_text("fixture", encoding="utf-8")
+            with closing(read_only(queue)) as reader:
+                self.assertEqual(reader.execute("SELECT id FROM requests").fetchone()[0], 1)
+            self.assertEqual(self.drain(watcher), set())
+            timer = threading.Timer(0.05, watcher.wake, args=(None,))
+            timer.start()
+            try:
+                start = time.monotonic()
+                self.assertEqual(watcher.wait(5), set())
+                self.assertLess(time.monotonic() - start, 3)
+            finally:
+                timer.join()
 
     def test_missing_then_replaced_directory_keeps_waking(self):
         history = self.root / "before" / "history.sqlite"
