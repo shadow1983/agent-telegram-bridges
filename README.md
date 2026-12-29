@@ -144,3 +144,9 @@ python3 -B -m unittest discover -s antigravity
 ```
 
 If your Claude version supports plugin testing, also run `claude plugin test ccask/mods/ccask-bridge`.
+
+## License
+
+Copyright © 2026 Yuri Bulava · vroves.com · yuri.bulava@gmail.com
+
+Yuri Bulava is the author and copyright holder. The [Yuri Bulava Attribution License 1.0](LICENSE) permits use, modification and redistribution, including commercial use, with the required credit and license. Credit must also be accessible to users of products or hosted services providing the software or its functionality.
