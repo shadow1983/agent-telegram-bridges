@@ -13,13 +13,13 @@ its existing permissions.
 """
 
 import contextlib
-import fcntl
 import json
 import os
 import pathlib
 import re
 import stat
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -27,6 +27,15 @@ import urllib.request
 from telegram_content import DEFAULT_TITLE, safe_title
 
 INSTALL_HOME = None  # Bound by setup_claude.py in its installed copy.
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    source = pathlib.Path(__file__).resolve().parent
+    if INSTALL_HOME is None and source.name == "ccask" and (source.parent / "install.py").is_file():
+        sys.path.append(str(source.parent))
+    import winbridge as fcntl
+else:
+    import fcntl
+
 VERSION = "ccask 3.1 (2026-12-26)"
 API = "https://api.telegram.org/bot{token}/{method}"
 TG_LIMIT = 4096          # Telegram message limit in UTF-16 code units.
@@ -88,9 +97,19 @@ def outbox_dir():
     return state_dir() / "outbox"
 
 
+def reserved_windows_name(name):
+    if hasattr(os.path, "isreserved"):
+        return os.path.isreserved(name)
+    return pathlib.PureWindowsPath(name).is_reserved()
+
+
 def safe_project(name):
     """Return a safe, nonempty directory name using letters, digits, '-', '_', and '.'."""
     name = NAME_BAD.sub("_", (name or "").strip())
+    if WINDOWS:
+        name = name.rstrip(".")
+        if reserved_windows_name(name):
+            name = "_" + name
     if not name.strip("."):
         name = "_" * max(1, len(name))
     if name.startswith("."):
@@ -100,7 +119,7 @@ def safe_project(name):
 
 def project_name(value):
     """Use the supplied project name or default to the current directory name."""
-    return safe_project((value or "").strip() or os.path.basename(os.getcwd().rstrip("/")))
+    return safe_project((value or "").strip() or pathlib.Path.cwd().name)
 
 
 def inbox_dir(project):
@@ -114,6 +133,9 @@ def ensure_dir(path):
     """
     path = pathlib.Path(path)
     base = state_dir()
+    if WINDOWS:
+        fcntl.private_dir(path)
+        return
     try:
         rel = path.relative_to(base)
     except ValueError:
@@ -134,6 +156,8 @@ def ensure_dir(path):
 # ---------- configuration and API ----------
 
 def read_private_json(path):
+    if WINDOWS:
+        return json.loads(fcntl.read_file(path))
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
@@ -145,15 +169,23 @@ def read_config():
     """Load the configuration, verifying the pinned installation's paired bot and owner."""
     path = config_path()
     try:
-        cfg = read_private_json(path) if INSTALL_HOME is not None else json.loads(path.read_text())
+        cfg = (read_private_json(path) if WINDOWS or INSTALL_HOME is not None
+               else json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         raise ConfigError(f"Cannot read configuration at {path}") from None
     if not isinstance(cfg, dict):
         raise ConfigError(f"Unexpected configuration format at {path}")
+    if WINDOWS:
+        if "bot_token" in cfg:
+            raise ConfigError("The Windows ccask configuration must use the paired credential store.")
+        try:
+            cfg["bot_token"] = fcntl.read_token("claude", home=bridge_home())
+        except (OSError, ValueError):
+            raise ConfigError("Cannot read the paired Claude credential.") from None
     token, owner = cfg.get("bot_token"), cfg.get("chat_id")
     if not isinstance(token, str) or ":" not in token or owner is None or not str(owner).strip():
         raise ConfigError(f"Missing bot_token or chat_id in {path}")
-    if INSTALL_HOME is not None:
+    if WINDOWS or INSTALL_HOME is not None:
         pairing = bridge_home() / ".config" / "agent-telegram-bridges" / "identities.json"
         try:
             records = read_private_json(pairing)
@@ -220,8 +252,21 @@ def unlock(fd):
 
 
 def open_lock(path):
+    if WINDOWS:
+        return fcntl.open_lock(path)
     ensure_dir(path.parent)
     return os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+
+
+def open_windows_private(path, flags):
+    fcntl.verify_path(path)
+    fd = os.open(path, flags | os.O_BINARY, 0o600)
+    try:
+        fcntl.verify_private(fd)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
 
 
 @contextlib.contextmanager
@@ -239,15 +284,34 @@ def write_json(path, obj):
     """Write a mode 0600 file atomically so readers see a complete version."""
     ensure_dir(path.parent)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(3).hex()}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(obj, f, ensure_ascii=False)
-    os.replace(tmp, path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = open_windows_private(tmp, flags) if WINDOWS else os.open(tmp, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        replace_file(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def replace_file(source, target):
+    if WINDOWS:
+        # Python readers do not share delete access on Windows. Let them close first.
+        for _ in range(10):
+            try:
+                os.replace(source, target)
+                return
+            except OSError as error:
+                if getattr(error, "winerror", None) not in (32, 33):
+                    raise
+                time.sleep(0.02)
+    os.replace(source, target)
 
 
 def read_json(path, default):
     try:
-        return json.loads(path.read_text())
+        data = fcntl.read_file(path) if WINDOWS else path.read_text(encoding="utf-8")
+        return json.loads(data)
     except Exception:
         return default
 
@@ -255,7 +319,7 @@ def read_json(path, default):
 def notify_on():
     """Match ccask.py and default to enabled if the setting cannot be read."""
     try:
-        return json.loads(notify_path().read_text())["on"] is not False
+        return json.loads(notify_path().read_text(encoding="utf-8"))["on"] is not False
     except Exception:
         return True
 
@@ -264,6 +328,8 @@ def notify_on():
 
 def proc_start(pid):
     """Return the process start time to detect PID reuse, or None if unknown."""
+    if WINDOWS:
+        return fcntl.process_start(pid)
     try:
         with open(f"/proc/{int(pid)}/stat") as f:
             return f.read().rsplit(")", 1)[1].split()[19]
@@ -285,15 +351,36 @@ def registration_live(info):
     if not isinstance(info, dict) or "start" not in info:
         return False
     try:
-        os.kill(int(info["pid"]), 0)
+        pid = int(info["pid"])
+        if WINDOWS:
+            if not fcntl.process_alive(pid):
+                return False
+        else:
+            os.kill(pid, 0)
     except PermissionError:
         pass
     except Exception:
         return False
     if info["start"] is None:
         return True
-    now = proc_start(info["pid"])
+    now = proc_start(pid)
     return now is None or now == info["start"]
+
+
+def idle_seconds(ioreg):
+    """Return local keyboard and mouse inactivity, or None if unavailable."""
+    try:
+        if WINDOWS:
+            import win32api
+
+            last = win32api.GetLastInputInfo()
+            return ((win32api.GetTickCount() - last) & 0xFFFFFFFF) / 1000
+        out = subprocess.run([ioreg, "-c", "IOHIDSystem"], capture_output=True,
+                             text=True, timeout=3).stdout
+        found = re.findall(r'"HIDIdleTime"\s*=\s*(\d+)', out)
+        return min(int(ns) for ns in found) / 1e9
+    except Exception:
+        return None
 
 
 def touch_seen(projects):
@@ -424,7 +511,7 @@ def sessions():
             continue
         cwd = info.get("cwd")
         project = one_line(info.get("project")) or (
-            one_line(os.path.basename(cwd.rstrip("/"))) if isinstance(cwd, str) else "")
+            one_line(pathlib.PurePath(cwd).name) if isinstance(cwd, str) else "")
         display_project = display_title(project, "")
         title = display_title(info.get("title"), f"{display_project} · {key}" if display_project else key)
         state = info.get("state")

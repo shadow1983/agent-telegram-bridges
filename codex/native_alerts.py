@@ -3,8 +3,10 @@
 import argparse
 from contextlib import closing
 import json
+import ntpath
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import re
 import sqlite3
 import stat
 import sys
@@ -15,6 +17,9 @@ from typing import NamedTuple
 from native_content import DEFAULT_TITLE, INPUT_LIMIT, decision_text, public_item, safe_title
 from native_queue import Queue, STATE, telegram_origin
 from telegram_transport import require_configuration
+
+if os.name == "nt":
+    import winbridge
 
 CODEX_STATE = Path.home() / ".codex"
 CONFIG_NAME = "alerts.json"
@@ -27,14 +32,14 @@ VISIBLE_THREADS = """
     FROM projects AS p
     JOIN project_roots AS r ON r.project_id=p.id
     JOIN threads AS t ON t.cwd=r.path COLLATE BINARY
-    WHERE p.id<>'' AND r.path LIKE '/%' AND t.id<>'' AND t.archived=0 AND t.preview<>'' AND t.source='vscode'
+    WHERE p.id<>'' AND {root_predicate} AND t.id<>'' AND t.archived=0 AND t.preview<>'' AND t.source='vscode'
       AND t.attached_thread_parent_id IS NULL AND t.agent_path IS NULL
       AND t.agent_nickname IS NULL AND t.agent_role IS NULL
       AND t.originator='Codex Desktop'
       AND t.thread_source IN ('user','agent_created_thread')
       AND (t.project_id=p.id OR (t.project_id IS NULL AND NOT EXISTS (
           SELECT 1 FROM project_roots AS other
-          WHERE other.path=r.path AND other.project_id<>p.id
+          WHERE other.path=r.path COLLATE BINARY AND other.project_id<>p.id
       )))
     ORDER BY p.position, t.recency_at_ms DESC, t.id
 """
@@ -102,6 +107,31 @@ def read_only(path):
     return db
 
 
+def windows_project_root(value):
+    """Accept native drive-absolute spellings without Windows path aliases."""
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z]:[/\\][^:<>\"|?*\x00-\x1f]*", value):
+        return False
+    is_reserved = getattr(ntpath, "isreserved", None)
+    return all(not part or (not part.endswith((".", " "))
+                            and not (is_reserved(part) if is_reserved else PureWindowsPath(part).is_reserved()))
+               for part in re.split(r"[/\\]", value[3:]))
+
+
+def sidebar_rows(db, *, windows=os.name == "nt"):
+    if windows:
+        db.create_function("native_project_root", 1, windows_project_root, deterministic=True)
+    predicate = "native_project_root(r.path)" if windows else "r.path LIKE '/%'"
+    return db.execute(VISIBLE_THREADS.format(root_predicate=predicate)).fetchall()
+
+
+def read_queue(queue_state):
+    path = queue_state / "queue.sqlite3"
+    if os.name == "nt":
+        winbridge.verify_private(queue_state)
+        winbridge.verify_private(path)
+    return read_only(path)
+
+
 def unique_object(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -136,7 +166,7 @@ def eligible_threads(rows, config):
 def current_routes(queue_state, codex_state=CODEX_STATE):
     config = read_config(queue_state)
     with closing(read_only(codex_state / "state_5.sqlite")) as state:
-        return eligible_threads(state.execute(VISIBLE_THREADS), config)
+        return eligible_threads(sidebar_rows(state), config)
 
 
 def activate(rows, seed_rows, anchor_id, now_ms, router_thread_id=None):
@@ -176,6 +206,14 @@ def activate(rows, seed_rows, anchor_id, now_ms, router_thread_id=None):
 
 
 def private_config_path(queue_state, *, create=False):
+    if os.name == "nt":
+        if create:
+            winbridge.private_dir(queue_state)
+        else:
+            winbridge.verify_private(queue_state)
+        if not stat.S_ISDIR(queue_state.lstat().st_mode):
+            raise ValueError("Alert state directory must be private")
+        return queue_state / CONFIG_NAME
     if create:
         queue_state.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory = queue_state.lstat()
@@ -184,22 +222,49 @@ def private_config_path(queue_state, *, create=False):
     return queue_state / CONFIG_NAME
 
 
+def publish_file(source, destination):
+    # Both operations fail if the destination already exists.
+    if os.name == "nt":
+        os.rename(source, destination)
+    else:
+        os.link(source, destination)
+
+
 def save_config(queue_state, config):
     path = private_config_path(queue_state, create=True)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=queue_state) as tmp:
-        json.dump(config, tmp, ensure_ascii=False)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        # Publish the whole configuration at once and preserve any existing cutoff.
-        os.link(tmp.name, path)
+    windows = os.name == "nt"
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=queue_state, delete=not windows)
+    pending = Path(tmp.name)
+    try:
+        with tmp:
+            json.dump(config, tmp, ensure_ascii=False)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            if not windows:
+                publish_file(pending, path)
+        if windows:
+            winbridge.verify_private(pending)
+            publish_file(pending, path)
+    finally:
+        if windows:
+            pending.unlink(missing_ok=True)
 
 
 def read_config(queue_state):
     path = private_config_path(queue_state)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if os.name == "nt":
+        winbridge.verify_path(path)
+        flags = os.O_BINARY
+    else:
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(path, os.O_RDONLY | flags)
     with os.fdopen(fd, "r", encoding="utf-8") as config_file:
         info = os.fstat(config_file.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Alert configuration must be private")
+        if os.name == "nt":
+            winbridge.verify_private(config_file)
+        elif info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError("Alert configuration must be private")
         config = json.load(config_file)
     if not isinstance(config, dict):
@@ -287,7 +352,7 @@ def can_notify(db, event):
 
 
 def check_queue(queue_state, events):
-    with closing(read_only(queue_state / "queue.sqlite3")) as db:
+    with closing(read_queue(queue_state)) as db:
         active = {r["thread_id"]: r["title"] for r in active_registry(db)}
         candidates = [event for event in events if can_notify(db, event)]
     return active, candidates
@@ -330,13 +395,14 @@ def main(argv=None):
     except RuntimeError as error:
         print(str(error), file=sys.stderr)
         return 1
-    os.umask(0o077)
+    if os.name != "nt":
+        os.umask(0o077)
     try:
         now_ms = time.time_ns() // 1_000_000
         config = None if args.action == "initialize" else read_config(args.state)
         with closing(read_only(args.codex_state / "state_5.sqlite")) as state:
             state.execute("BEGIN")
-            rows = state.execute(VISIBLE_THREADS).fetchall()
+            rows = sidebar_rows(state)
             if config is not None:
                 routes = eligible_threads(rows, config)
         if config is None:

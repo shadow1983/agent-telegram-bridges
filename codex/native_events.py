@@ -1,6 +1,8 @@
 """Wake the local Codex Telegram bridge on database changes."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+import math
 import os
 from pathlib import Path
 import select
@@ -10,14 +12,23 @@ import subprocess
 import sys
 import time
 
-
-INVALIDATED = select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME | select.KQ_NOTE_REVOKE
-CHANGED = select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_ATTRIB
+if os.name == "nt":
+    import ntsecuritycon
+    import pywintypes
+    import win32con
+    import win32event
+    import win32file
+    import winerror
+    import winbridge
+else:
+    INVALIDATED = select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME | select.KQ_NOTE_REVOKE
+    CHANGED = select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_ATTRIB
 MAX_SENDERS = 2
 RETRY_DELAYS = (2.0, 8.0, 30.0)
+FILE_ACTION_MODIFIED = 3  # FILE_NOTIFY_INFORMATION action from winnt.h
 
 
-class Watcher:
+class KqueueWatcher:
     def __init__(self, paths):
         self.paths = paths
         self.queue_dirs = {path.parent for path, label in paths.items() if label == "queue"}
@@ -156,6 +167,179 @@ class Watcher:
             os.write(self.write_fd, b"\0")
         except BlockingIOError:
             pass
+
+
+class WindowsDirectory:
+    def __init__(self, path, identity):
+        winbridge.verify_path(path)
+        self.identity = identity
+        self.buffer = win32file.AllocateReadBuffer(32 * 1024)
+        self.event = win32event.CreateEvent(None, True, False, None)
+        self.overlapped = pywintypes.OVERLAPPED()
+        self.overlapped.hEvent = self.event
+        self.handle = None
+        self.pending = False
+        try:
+            self.handle = win32file.CreateFile(
+                str(path), ntsecuritycon.FILE_LIST_DIRECTORY,
+                win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE | win32con.FILE_SHARE_DELETE,
+                None, win32con.OPEN_EXISTING,
+                win32con.FILE_FLAG_BACKUP_SEMANTICS | win32con.FILE_FLAG_OVERLAPPED
+                | win32file.FILE_FLAG_OPEN_REPARSE_POINT, None,
+            )
+            attributes = win32file.GetFileInformationByHandle(self.handle)[0]
+            if attributes & win32con.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise OSError("Cannot watch a directory reparse point")
+            self.arm()
+        except BaseException:
+            self.close()
+            raise
+
+    def arm(self):
+        win32event.ResetEvent(self.event)
+        win32file.ReadDirectoryChangesW(
+            self.handle, self.buffer, False,
+            win32con.FILE_NOTIFY_CHANGE_FILE_NAME | win32con.FILE_NOTIFY_CHANGE_DIR_NAME
+            | win32con.FILE_NOTIFY_CHANGE_LAST_WRITE | win32con.FILE_NOTIFY_CHANGE_SIZE
+            | win32con.FILE_NOTIFY_CHANGE_ATTRIBUTES,
+            self.overlapped,
+        )
+        self.pending = True
+
+    def changes(self):
+        self.pending = False
+        try:
+            size = win32file.GetOverlappedResult(self.handle, self.overlapped, False)
+        except pywintypes.error as error:
+            if error.winerror != winerror.ERROR_NOTIFY_ENUM_DIR:
+                raise
+            size = 0
+        changes = win32file.FILE_NOTIFY_INFORMATION(self.buffer, size) if size else None
+        self.arm()
+        return changes
+
+    def close(self):
+        try:
+            if self.handle is not None:
+                if self.pending:
+                    # This thread issued the read. Keep the buffer alive until cancellation completes.
+                    with suppress(pywintypes.error):
+                        win32file.CancelIo(self.handle)
+                    with suppress(pywintypes.error):
+                        win32file.GetOverlappedResult(self.handle, self.overlapped, True)
+                self.handle.Close()
+        finally:
+            self.event.Close()
+
+
+class WindowsWatcher:
+    def __init__(self, paths):
+        self.paths = dict(paths)
+        self.queues = {path for path, label in paths.items() if label == "queue"}
+        for queue in self.queues:
+            for suffix in ("-journal", "-wal"):
+                self.paths[queue.with_name(queue.name + suffix)] = "queue"
+        self.watches = {}
+        self.retired = ()  # Windows watches directories without opening SQLite files.
+        self.wake_event = win32event.CreateEvent(None, False, False, None)
+        try:
+            self.reconcile()
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        try:
+            for watch in self.watches.values():
+                watch.close()
+            self.watches.clear()
+        finally:
+            self.wake_event.Close()
+
+    def close_retired(self):
+        pass
+
+    def reconcile(self):
+        files = {}
+        topology = {}
+        for path, label in self.paths.items():
+            directory = path.parent
+            while directory != directory.parent and not directory.is_dir():
+                directory = directory.parent
+            if directory == path.parent:
+                files.setdefault(directory, {})[path.name.casefold()] = (path, label)
+                if directory == directory.parent:
+                    continue
+                name, directory = directory.name, directory.parent
+            else:
+                name = path.parent.relative_to(directory).parts[0]
+            topology.setdefault(directory, {}).setdefault(name.casefold(), set()).add(label)
+        directories = files.keys() | topology.keys()
+        for directory in directories:
+            info = directory.lstat()
+            identity = info.st_dev, info.st_ino
+            existing = self.watches.get(directory)
+            if existing is None or existing.identity != identity:
+                replacement = WindowsDirectory(directory, identity)
+                self.watches[directory] = replacement
+                if existing is not None:
+                    existing.close()
+        for directory in self.watches.keys() - directories:
+            self.watches.pop(directory).close()
+        self.files, self.topology = files, topology
+
+    def wait(self, timeout=None):
+        watches = list(self.watches.items())
+        handles = [self.wake_event, *(watch.event for _, watch in watches)]
+        milliseconds = win32event.INFINITE if timeout is None else math.ceil(max(0, timeout) * 1000)
+        index = win32event.WaitForMultipleObjects(handles, False, milliseconds) - win32event.WAIT_OBJECT_0
+        if index == 0 or index == win32event.WAIT_TIMEOUT - win32event.WAIT_OBJECT_0:
+            return set()
+        directory, watch = watches[index - 1]
+        files = self.files.get(directory, {})
+        topology = self.topology.get(directory, {})
+        try:
+            events = watch.changes()
+        except pywintypes.error as error:
+            if error.winerror not in (winerror.ERROR_ACCESS_DENIED, winerror.ERROR_INVALID_HANDLE,
+                                      winerror.ERROR_FILE_NOT_FOUND, winerror.ERROR_PATH_NOT_FOUND,
+                                      winerror.ERROR_OPERATION_ABORTED):
+                raise
+            self.watches.pop(directory).close()
+            events = None
+        changes = set()
+        reconcile = events is None
+        if reconcile:
+            # A full buffer or replaced directory invalidates the queued names.
+            changes.update(label for _, label in files.values())
+            changes.update(label for labels in topology.values() for label in labels)
+        else:
+            for action, filename in events:
+                name = filename.casefold()
+                modified = action == FILE_ACTION_MODIFIED
+                if name in files:
+                    path, label = files[name]
+                    changes.add(label)
+                    if path in self.queues and not modified:
+                        changes.add("alerts")
+                if name in topology and not modified:
+                    changes.update(topology[name])
+                    reconcile = True
+        if reconcile:
+            self.reconcile()
+        return changes
+
+    def wake(self, _):
+        win32event.SetEvent(self.wake_event)
+
+
+Watcher = WindowsWatcher if os.name == "nt" else KqueueWatcher
 
 
 class Debounce:
@@ -327,12 +511,15 @@ def main():
     from native_send import pending_requests
     from telegram_transport import require_configuration
 
+    if os.name == "nt":
+        winbridge.ensure_stdio()
     try:
         require_configuration()
     except RuntimeError as error:
         sys.exit(str(error))
 
-    os.umask(0o077)
+    if os.name != "nt":
+        os.umask(0o077)
     paths = {
         CODEX_STATE / "state_5.sqlite": "alerts",
         CODEX_STATE / "state_5.sqlite-wal": "alerts",

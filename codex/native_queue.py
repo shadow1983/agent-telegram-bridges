@@ -13,6 +13,9 @@ from uuid import uuid4
 from native_content import NOTIFICATION_TEXT, format_notification
 from telegram_transport import OWNER_ID, require_configuration
 
+if os.name == "nt":
+    import winbridge
+
 STATE = Path.home() / ".local/state/codex-telegram-native"
 LOCAL_FRESH_SECONDS = 5 * 60
 
@@ -53,13 +56,21 @@ def telegram_origin(db, thread_id, host_id, turn_id, *, ambiguous_after=None):
 
 class Queue:
     def __init__(self, state=STATE):
-        state.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if state.is_symlink() or state.stat().st_mode & 0o077:
-            raise RuntimeError("Queue directory must be private")
         path = state / "queue.sqlite3"
-        fd = os.open(path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
+        if os.name == "nt":
+            winbridge.private_dir(state)
+            winbridge.verify_path(path)
+            flags = os.O_BINARY
+        else:
+            state.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if state.is_symlink() or state.stat().st_mode & 0o077:
+                raise RuntimeError("Queue directory must be private")
+            flags = os.O_NOFOLLOW
+        fd = os.open(path, os.O_CREAT | os.O_RDONLY | flags, 0o600)
         with os.fdopen(fd, "rb") as file:
-            if os.fstat(file.fileno()).st_mode & 0o077:
+            if os.name == "nt":
+                winbridge.verify_private(file)
+            elif os.fstat(file.fileno()).st_mode & 0o077:
                 raise RuntimeError("Queue database must be private")
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row

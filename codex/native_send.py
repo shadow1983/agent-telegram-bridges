@@ -5,19 +5,28 @@ import asyncio
 from contextlib import asynccontextmanager, closing, suppress
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import re
 import sqlite3
+import subprocess
 import sys
 import time
 from uuid import UUID
 
-from native_alerts import CODEX_STATE, VISIBLE_THREADS, eligible_threads, read_config, read_only
+from native_alerts import (
+    CODEX_STATE, eligible_threads, read_config, read_only, read_queue, sidebar_rows, windows_project_root,
+)
 from native_content import format_reply
 from native_dispatch import (
     ACTIVATION_KEY, claim, identity, list_requests, record_receipt, request, warn_uncertain,
 )
 from native_queue import Queue, STATE
 from telegram_transport import OWNER_ID, require_configuration
+
+if os.name == "nt":
+    import win32api
+    import win32file
+    import winbridge
 
 APPLICATIONS = Path("/Applications")
 CODEX_CLI_PATHS = (
@@ -64,7 +73,7 @@ def activate(queue):
 def scope_and_roots(queue_state, codex_state):
     config = read_config(queue_state)
     with closing(read_only(codex_state / "state_5.sqlite")) as state:
-        rows = list(state.execute(VISIBLE_THREADS))
+        rows = sidebar_rows(state)
     scope = eligible_threads(rows, config)
     roots = {row["id"]: row["root"] for row in rows if row["id"] in scope}
     return scope, roots
@@ -90,7 +99,7 @@ def latest_turn(history, thread_id):
 
 
 def pending_requests(queue_state, codex_state):
-    with closing(read_only(queue_state / "queue.sqlite3")) as db:
+    with closing(read_queue(queue_state)) as db:
         floor = activation_floor(db)
         if floor is None:
             return []
@@ -138,7 +147,7 @@ class AppServer:
         self.completed = None
 
     async def send(self, message):
-        self.process.stdin.write(json.dumps(message).encode() + b"\n")
+        self.process.stdin.write(json.dumps(message).encode("utf-8") + b"\n")
         await self.process.stdin.drain()
 
     async def read(self):
@@ -178,7 +187,87 @@ class AppServer:
                 await self.read()
 
 
+def windows_local_path(value):
+    if not windows_project_root(value):
+        return False
+    try:
+        if win32file.GetDriveType(value[:2] + "\\") != win32file.DRIVE_FIXED:
+            return False
+        winbridge.verify_path(Path(value))
+    except OSError:
+        return False
+    return True
+
+
+def windows_cli_candidates():
+    local = os.environ.get("LOCALAPPDATA", "")
+    if windows_local_path(local):
+        directory = Path(local) / "OpenAI/Codex/bin"
+        # Desktop stages bundled executables in its own per-user version cache.
+        if windows_local_path(str(directory)):
+            for candidate in directory.glob("*/codex.exe"):
+                if re.fullmatch(r"[0-9a-fA-F]{16}", candidate.parent.name):
+                    try:
+                        changed = candidate.parent.lstat().st_mtime_ns
+                    except OSError:
+                        continue
+                    yield candidate, changed
+            yield directory / "codex.exe", 0
+
+
+def windows_store_candidates():
+    shell = Path(win32api.GetSystemDirectory()) / "WindowsPowerShell/v1.0/powershell.exe"
+    command = (
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+        "ConvertTo-Json -InputObject @(Get-AppxPackage -Name OpenAI.Codex | "
+        "Where-Object PublisherId -EQ '2p2nqsd0c76g0' | Sort-Object Version -Descending | "
+        "Select-Object -ExpandProperty InstallLocation) -Compress"
+    )
+    try:
+        result = subprocess.run(
+            [str(shell), "-NoProfile", "-NonInteractive", "-Command", command],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            cwd=shell.parent, creationflags=subprocess.CREATE_NO_WINDOW, timeout=15, check=True,
+        )
+        locations = json.loads(result.stdout.decode("utf-8"))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return
+    if isinstance(locations, list):
+        for location in locations:
+            if windows_project_root(location):
+                package = Path(location)
+                if (package.parent.name.casefold() == "windowsapps"
+                        and re.fullmatch(r"OpenAI\.Codex_[\d.]+_[a-z0-9]+__2p2nqsd0c76g0",
+                                         package.name, re.IGNORECASE | re.ASCII)):
+                    yield package / "app/resources/codex.exe"
+
+
+def usable_windows_cli(candidate):
+    if not windows_local_path(str(candidate)) or candidate.name.casefold() != "codex.exe":
+        return False
+    try:
+        if not candidate.is_file():
+            return False
+        result = subprocess.run(
+            [str(candidate), "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, cwd=candidate.parent, creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=8, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.stdout.startswith(b"codex-cli ")
+
+
 def locate_codex_cli(applications=APPLICATIONS):
+    if os.name == "nt":
+        for candidate, _ in sorted(windows_cli_candidates(), key=lambda item: item[1], reverse=True):
+            if usable_windows_cli(candidate):
+                return candidate
+        for candidate in windows_store_candidates():
+            if usable_windows_cli(candidate):
+                return candidate
+        raise NativeError("The bundled Codex CLI is unavailable. Install or repair Codex Desktop for Windows, open it as this user, and rerun setup.")
+
     for app_name, relative_path in CODEX_CLI_PATHS:
         bundle = applications / app_name
         candidate = bundle / relative_path
@@ -196,10 +285,12 @@ def locate_codex_cli(applications=APPLICATIONS):
 
 @asynccontextmanager
 async def app_server(cwd):
+    executable = await asyncio.to_thread(locate_codex_cli) if os.name == "nt" else locate_codex_cli()
     process = await asyncio.create_subprocess_exec(
-        str(locate_codex_cli()), "app-server", "--listen", "stdio://", cwd=cwd,
+        str(executable), "app-server", "--listen", "stdio://", cwd=cwd,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, limit=4 * 1024 * 1024,
+        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
     )
     try:
         yield AppServer(process)
@@ -231,7 +322,10 @@ async def verify_idle_thread(server, codex_state, thread_id, cwd):
         "clientInfo": {"name": "codex_telegram_bridge", "version": "1.0.0"},
         "capabilities": {"experimentalApi": True},
     })
-    if init.get("codexHome") != str(codex_state):
+    home = init.get("codexHome")
+    same_home = (windows_project_root(home) and PureWindowsPath(home) == PureWindowsPath(codex_state)
+                 if os.name == "nt" else home == str(codex_state))
+    if not same_home:
         raise NativeError("App server opened a different Codex home")
     await server.send({"method": "initialized"})
     read = await server.call("thread/read", {"threadId": thread_id, "includeTurns": False})
@@ -290,7 +384,9 @@ async def start_one(queue, queue_state, codex_state, request_id):
         return TEMPORARY
     scope, roots = scope_and_roots(queue_state, codex_state)
     cwd = roots.get(thread_id)
-    if cwd is None or not Path(cwd).is_absolute() or not Path(cwd).is_dir():
+    if cwd is None or (os.name == "nt" and not windows_local_path(cwd)):
+        return TEMPORARY
+    if not Path(cwd).is_absolute() or not Path(cwd).is_dir():
         return TEMPORARY
     route = {"id": request_id, "thread_id": thread_id, "host_id": "local"}
     claimed = False
@@ -360,7 +456,8 @@ def main(argv=None):
     except RuntimeError as error:
         print(str(error), file=sys.stderr)
         return 1
-    os.umask(0o077)
+    if os.name != "nt":
+        os.umask(0o077)
     try:
         queue = Queue(args.state)
         with closing(queue.db):

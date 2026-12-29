@@ -15,10 +15,10 @@ type Json = Record<string, unknown>
 type IsFsMutation = (name: 'fs.rename' | 'fs.remove', event: unknown) => boolean
 
 /** The engine beneath the mod: files and the few host commands, in memory. */
-function world(on: On, config = `${DIR}/config.json`, name?: string) {
+function world(on: On, config = `${DIR}/config.json`, name?: string, home = '/home/u') {
   const clock = mock.clock(on, { now: START_S * 1000 })
   mock.env(on, {
-    HOME: '/home/u',
+    HOME: home,
     CCASK_CONFIG: config,
     CLAUDE_CODE_HOST_SESSION_ID: 'local_1',
     ...(name !== undefined && { CLAUDE_CODE_SESSION_NAME: name }),
@@ -31,6 +31,7 @@ function world(on: On, config = `${DIR}/config.json`, name?: string) {
   const prompts: { text: string; asUser: boolean }[] = []
   const session = {
     id: ID, status: 'idle' as 'idle' | 'busy' | 'waiting', refuses: false,
+    cwd: '/work/sample-project',
     attended: '1' as string | undefined,
     /** Holds a submission until it resolves. */
     held: undefined as Promise<void> | undefined,
@@ -42,7 +43,7 @@ function world(on: On, config = `${DIR}/config.json`, name?: string) {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   on('session.id', () => ({ value: session.id }))
-  on('session.cwd', () => ({ value: '/work/sample-project' }))
+  on('session.cwd', () => ({ value: session.cwd }))
   on('session.surfaces', () => ({ value: ['desktop'] as const }))
   on('session.info', () => ({
     value: {
@@ -99,24 +100,33 @@ function world(on: On, config = `${DIR}/config.json`, name?: string) {
 
     return next(e)
   })
-  on('fs.exists', (_, e) => ({
-    value: [...files.keys()].some(path => path === e.path || path.startsWith(`${e.path}/`)),
-  }))
-  on('fs.list', (_, e) => ({
-    value: [...files.keys()]
-      .filter(path => path.startsWith(`${e.path}/`))
-      .map(path => ({
-        name: path.slice(e.path.length + 1),
-        kind: 'file' as const,
-        size: 1,
-        mtimeMs: 0,
-        isLink: false,
-      })),
-  }))
-  on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
+  // POSIX hosts resolve simulated drive paths under the plugin directory before dispatching fs events.
+  const fileKey = (path: string) => /^[a-z]:[\\/]/i.test(home)
+    ? path.replaceAll('\\', '/').replace(/^.*\/(?=[a-z]:\/)/i, '')
+    : path
+  on('fs.exists', (_, e) => {
+    const key = fileKey(e.path)
+    return { value: [...files.keys()].some(path => path === key || path.startsWith(`${key}/`)) }
+  })
+  on('fs.list', (_, e) => {
+    const folder = `${fileKey(e.path)}/`
+    return {
+      value: [...files.keys()]
+        .filter(path => path.startsWith(folder))
+        .map(path => ({
+          name: path.slice(folder.length),
+          kind: 'file' as const,
+          size: 1,
+          mtimeMs: 0,
+          isLink: false,
+        })),
+    }
+  })
+  on('fs.read', (_, e) => ({ value: files.get(fileKey(e.path)) ?? '' }))
   on('fs.write', (_, e) => {
-    files.set(e.path, e.text)
-    log.push(`write ${e.path}`)
+    const key = fileKey(e.path)
+    files.set(key, e.text)
+    log.push(`write ${key}`)
 
     return { value: undefined }
   })
@@ -132,8 +142,15 @@ function world(on: On, config = `${DIR}/config.json`, name?: string) {
     } else if (command === 'rm') {
       files.delete(args.at(-1) ?? '')
     } else if (command === 'python3') {
-      sends.push(e.argv)
-      exitCode = 2 // a script without --outbox
+      const [operation, from = '', to = ''] = args.slice(4)
+      if (args[3]?.endsWith('/ccask_files.py')) {
+        if (operation === 'mkdir') await session.mkdir
+        else if (operation === 'rename' && !rename(from, to)) exitCode = 1
+        else if (operation === 'remove') files.delete(from)
+      } else {
+        sends.push(e.argv)
+        exitCode = 2 // a script without --outbox
+      }
     }
 
     return {
@@ -171,6 +188,31 @@ function world(on: On, config = `${DIR}/config.json`, name?: string) {
 const SESSION = { cwd: '/work/sample-project', surface: 'desktop', isInteractive: true } as const
 const end = (turnId: string, answer: string) =>
   ({ turnId, answer, durationMs: 1, isAborted: false, reason: 'answer' }) as const
+
+test('Windows sessions use the native helper and preserve paths with spaces in argv', async ($, on) => {
+  const home = "C:/Users/Owner's Test Home"
+  const dir = `${home}/.config/ccask`
+  const w = world(on, `${dir}/config.json`, undefined, home.replaceAll('/', '\\'))
+  w.session.cwd = 'C:\\Projects\\Sample Project'
+  w.files.set(`${dir}/inbox/${KEY}/1.json`, JSON.stringify({ text: 'München', date: START_S, message_id: 15 }))
+  await $.session.start({ ...SESSION, cwd: w.session.cwd })
+  await w.clock.advance(4_000)
+
+  const native = ['python3', '-X', 'utf8', '-B', `${home}/.claude/hooks/ccask_files.py`]
+  expect(w.commands[0]).toEqual([...native, 'mkdir', `${dir}/sessions`, `${dir}/outbox`, `${dir}/delivered`])
+  expect(JSON.parse(w.files.get(`${dir}/sessions/${ID}.json`) ?? '{}').project).toBe('Sample Project')
+  expect(w.prompts).toEqual([{ text: `München\n\n${NOTE}`, asUser: true }])
+
+  await $.turn.start({ text: w.prompts[0]!.text, turnId: 'win1' })
+  await $.turn.complete(end('win1', 'Ready 🚍'))
+  await w.clock.settle()
+  const outbox = [...w.files.keys()].find(path => path.startsWith(`${dir}/outbox/`))
+  expect(outbox).toBeDefined()
+  expect(JSON.parse(w.files.get(outbox!) ?? '{}')).toMatchObject({ text: 'Ready 🚍', reply_to: 15 })
+  expect(w.sends).toEqual([['python3', '-X', 'utf8', '-B', `${home}/.claude/hooks/ccask_send.py`, '--outbox', outbox]])
+  expect(new Set(w.commands.map(([command]) => command))).toEqual(new Set(['python3']))
+  expect(w.commands).toContainEqual([...native, 'remove', expect.stringMatching(/\.taken$/)])
+})
 
 test('the registration is written, follows the state and is refreshed', async ($, on) => {
   const w = world(on)

@@ -25,13 +25,14 @@ QUESTION = {"question": 'Which option?', "header": 'Choice',
 def run_ccask(event, script=None):
     """Run ccask.py as a hook and return (stdout, exit code).
 
-    A real hook releases its lock on process exit. Here it runs inside the test,
-    so close the lock descriptors it opened ourselves.
+    The legacy fixture releases its lock on process exit. Track its descriptors
+    so it can also run in this process.
     """
     out = io.StringIO()
     code = 0
     me = threading.get_ident()
     real_open = os.open
+    real_close = os.close
     opened = []
 
     def tracking_open(p, *a, **kw):
@@ -40,8 +41,14 @@ def run_ccask(event, script=None):
             opened.append(fd)
         return fd
 
+    def tracking_close(fd):
+        if threading.get_ident() == me and fd in opened:
+            opened.remove(fd)
+        real_close(fd)
+
     with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(event))), \
             mock.patch.object(os, "open", tracking_open), \
+            mock.patch.object(os, "close", tracking_close), \
             contextlib.redirect_stdout(out):
         try:
             runpy.run_path(script or CCASK, run_name="__main__")
@@ -49,7 +56,7 @@ def run_ccask(event, script=None):
             code = e.code or 0
         finally:
             for fd in opened:
-                os.close(fd)
+                real_close(fd)
     return out.getvalue(), code
 
 

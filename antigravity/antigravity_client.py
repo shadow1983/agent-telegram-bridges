@@ -13,9 +13,13 @@ from pathlib import Path
 
 from telegram_content import public_item
 
+if os.name == "nt":
+    import win32file
+    import winbridge
+
 DEFAULT_PROJECTS_DIR = Path.home() / ".gemini/config/projects"
 DEFAULT_BRAIN_DIR = Path.home() / ".gemini/antigravity/brain"
-DEFAULT_AGENTAPI_BIN = Path.home() / ".gemini/antigravity/bin/agentapi"
+DEFAULT_AGENTAPI_BIN = Path.home() / ".gemini/antigravity/bin" / ("agentapi.exe" if os.name == "nt" else "agentapi")
 IDLE_EMPTY_GRACE_SECONDS = 12.0
 MAX_RPC_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_RPC_ERROR_BYTES = 64 * 1024
@@ -228,6 +232,8 @@ class AntigravityClient:
 
         for path in sorted(self.projects_dir.glob("*.json")):
             try:
+                if os.name == "nt":
+                    winbridge.verify_path(path)
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
@@ -377,6 +383,26 @@ class AntigravityClient:
             return self.get_conversation(conv_id)
         raise AntigravityError("CreateConversation returned unexpected payload")
 
+    def _windows_agentapi(self):
+        executable = Path(self.agentapi_exe) if self.agentapi_exe else DEFAULT_AGENTAPI_BIN
+        try:
+            drive = executable.drive
+            if (not executable.is_absolute() or len(drive) != 2 or not drive[0].isascii()
+                    or not drive[0].isalpha() or drive[1] != ":"
+                    or executable.suffix.casefold() != ".exe"
+                    or win32file.GetDriveType(drive + "\\") != win32file.DRIVE_FIXED):
+                raise OSError("Unsafe agentapi path")
+            winbridge.verify_path(executable)
+            if executable.is_file():
+                return executable
+        except OSError:
+            pass
+        raise AntigravityError("Antigravity agentapi.exe is unavailable. Open or repair Antigravity Desktop.")
+
+    def validate_sidecar(self):
+        self._base_url()
+        self._windows_agentapi()
+
     def send_message_as_user(self, conversation_id, text):
         """Send a user message into an existing Antigravity conversation via agentapi."""
         if (
@@ -385,7 +411,17 @@ class AntigravityClient:
             or conversation_id.startswith("-")
         ):
             raise AntigravityError("Invalid conversation_id")
-        if self.agentapi_exe:
+        options = {}
+        if os.name == "nt":
+            self._base_url()
+            executable = self._windows_agentapi()
+            argv = [str(executable)]
+            if self.agentapi_exe:
+                argv.append("agentapi")
+            argv.extend(("send-message", "--as-user", conversation_id, text))
+            options = {"cwd": executable.parent, "creationflags": subprocess.CREATE_NO_WINDOW,
+                       "encoding": "utf-8", "errors": "replace"}
+        elif self.agentapi_exe:
             argv = [self.agentapi_exe, "agentapi", "send-message", "--as-user", conversation_id, text]
         else:
             argv = [str(DEFAULT_AGENTAPI_BIN), "send-message", "--as-user", conversation_id, text]
@@ -407,6 +443,7 @@ class AntigravityClient:
                 timeout=30,
                 check=False,
                 env=env,
+                **options,
             )
         except subprocess.TimeoutExpired:
             raise AntigravityError("agentapi send-message timed out", uncertain=True) from None
@@ -433,11 +470,18 @@ class AntigravityClient:
             or "/" in conversation_id
             or "\\" in conversation_id
             or "\x00" in conversation_id
+            or (os.name == "nt" and ":" in conversation_id)
             or conversation_id.strip() != conversation_id
         ):
             raise AntigravityError("Invalid conversation_id")
+        candidate = self.brain_dir / conversation_id / ".system_generated" / "logs"
+        if os.name == "nt":
+            try:
+                winbridge.verify_path(candidate)
+            except OSError:
+                raise AntigravityError("Invalid conversation_id path") from None
         base = self.brain_dir.resolve()
-        target = (self.brain_dir / conversation_id / ".system_generated" / "logs").resolve()
+        target = candidate.resolve()
         if not target.is_relative_to(base):
             raise AntigravityError("Invalid conversation_id path")
         return target
@@ -445,6 +489,8 @@ class AntigravityClient:
     @staticmethod
     def _stat_sig(path):
         try:
+            if os.name == "nt":
+                winbridge.verify_path(path)
             st = os.lstat(path)
         except OSError:
             return None
@@ -465,7 +511,11 @@ class AntigravityClient:
 
     @staticmethod
     def _open_nofollow(path):
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        if os.name == "nt":
+            winbridge.verify_path(path)
+            flags = os.O_RDONLY | os.O_BINARY
+        else:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(path, flags)
         try:
             st = os.fstat(fd)

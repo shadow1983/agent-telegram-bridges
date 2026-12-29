@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Pair and install the three Telegram bridges for the current macOS user."""
+"""Pair and install the three Telegram bridges for the current macOS or Windows user."""
 
 import argparse
 from contextlib import contextmanager
-import fcntl
 import getpass
 import http.client
 import json
@@ -21,6 +20,16 @@ from urllib.parse import urlencode
 import warnings
 from xml.parsers.expat import ExpatError
 
+
+WINDOWS = sys.platform == "win32"
+if WINDOWS:
+    try:
+        import winbridge
+        import win_jobs
+    except ImportError:
+        winbridge = None
+else:
+    import fcntl
 
 ROOT = Path(__file__).resolve().parent
 AGENTS = ("codex", "claude", "antigravity")
@@ -149,9 +158,12 @@ def prove_owner(token, username, expected_owner):
 
 def command(argv, *, timeout=25, **kwargs):
     try:
+        if WINDOWS:
+            kwargs.update(encoding="utf-8", errors="replace")
         return subprocess.run(argv, text=True, capture_output=True, check=False, timeout=timeout, **kwargs)
     except (OSError, subprocess.SubprocessError):
-        raise SetupError("A required macOS command did not complete.") from None
+        platform = "Windows" if WINDOWS else "macOS"
+        raise SetupError(f"A required {platform} command did not complete.") from None
 
 
 def path_exists(path):
@@ -159,6 +171,8 @@ def path_exists(path):
 
 
 def read_file(path, private=False):
+    if WINDOWS:
+        return winbridge.read_file(path, private=private)
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
@@ -178,7 +192,10 @@ def json_bytes(obj):
     return (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode()
 
 
-def write_file(path, data, *, mode=0o600, previous=None):
+def write_file(path, data, *, mode=0o600, previous=None, private_parent=True):
+    if WINDOWS:
+        winbridge.write_file(path, data, previous=previous, private_parent=private_parent)
+        return
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -204,11 +221,21 @@ class Installer:
         self.anti_config = home / ".gemini/config/config.json"
         self.sidecar = home / ".gemini/config/sidecars/telegram-bridge/sidecar.json"
         self.launch_dir = home / "Library/LaunchAgents"
-        self.domain = f"gui/{os.getuid()}"
+        if WINDOWS:
+            self.scheduler = None
+        else:
+            self.domain = f"gui/{os.getuid()}"
         self.records = {}
         self.record_bytes = None
 
     def safe_path(self, path):
+        if WINDOWS:
+            winbridge.verify_path(path)
+            for parent in reversed(path.relative_to(self.home).parents):
+                candidate = self.home / parent
+                if parent != Path(".") and candidate.exists():
+                    winbridge.verify_owned(candidate, directory=True)
+            return
         for parent in reversed(path.relative_to(self.home).parents):
             if parent == Path("."):
                 continue
@@ -223,6 +250,17 @@ class Installer:
     @contextmanager
     def lock(self):
         self.safe_path(self.config / ".lock")
+        if WINDOWS:
+            fd = winbridge.open_lock(self.config / ".lock")
+            try:
+                try:
+                    winbridge.flock(fd, winbridge.LOCK_EX | winbridge.LOCK_NB)
+                except BlockingIOError:
+                    raise SetupError("Another bridge setup operation is already in progress.") from None
+                yield
+            finally:
+                os.close(fd)
+            return
         self.config.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(self.config / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
@@ -240,6 +278,8 @@ class Installer:
     def load_records(self):
         self.safe_path(self.identity_file)
         if path_exists(self.identity_file):
+            if WINDOWS:
+                winbridge.verify_private(self.config)
             self.record_bytes = read_file(self.identity_file, private=True)
             self.records = parse_object(self.record_bytes)
         bot_ids, usernames, owners = set(), set(), set()
@@ -266,6 +306,12 @@ class Installer:
             return self.home / ".claude/hooks"
         return self.home / ".local/share" / f"{agent}-telegram-bridge"
 
+    def source_names(self, agent):
+        return (*SOURCES[agent], "winbridge.py") if WINDOWS else SOURCES[agent]
+
+    def source_path(self, agent, filename):
+        return self.root / filename if filename == "winbridge.py" else self.root / agent / filename
+
     def plist(self, label):
         return self.launch_dir / f"{label}.plist"
 
@@ -279,6 +325,12 @@ class Installer:
         return previous, config, sidecars
 
     def job_state(self, label, *, managed):
+        if WINDOWS:
+            for agent, jobs in JOBS.items():
+                for name, script, *args in jobs:
+                    if name == label:
+                        return self.scheduler.state(label, self.runtime(agent), script, args, managed=managed)
+            raise SetupError("Unknown Windows bridge task.")
         target = f"{self.domain}/{label}"
         result = command([LAUNCHCTL, "print", target])
         if result.returncode:
@@ -293,6 +345,11 @@ class Installer:
     def guard(self, agent):
         record = self.records.get(agent)
         managed = record is not None and record["stage"] == "managed"
+        if WINDOWS:
+            token = winbridge.token_path(agent, self.home)
+            self.safe_path(token)
+            if record is None and path_exists(token):
+                raise SetupError(f"An unmanaged {agent} bot token already exists.")
         if agent == "claude":
             self.safe_path(self.claude_config)
             override = os.environ.get("CCASK_CONFIG")
@@ -304,7 +361,8 @@ class Installer:
             self.safe_path(hooks / ".probe")
             if not managed and (any(hooks.glob("ccask*.py")) or
                                 path_exists(hooks / "telegram_content.py") or
-                                path_exists(hooks / "ccask-marketplace")):
+                                path_exists(hooks / "ccask-marketplace") or
+                                (WINDOWS and path_exists(hooks / "winbridge.py"))):
                 raise SetupError("Existing ccask hooks or plugin files need to be managed separately.")
         else:
             state = self.home / ".local/state"
@@ -323,6 +381,9 @@ class Installer:
             if path_exists(self.sidecar):
                 self.verify_sidecar()
         for label, script, *args in JOBS[agent]:
+            if WINDOWS:
+                self.scheduler.get(label, self.runtime(agent), script, args, managed=managed)
+                continue
             plist = self.plist(label)
             self.safe_path(plist)
             if path_exists(plist):
@@ -342,15 +403,23 @@ class Installer:
 
     def verify_sidecar(self):
         sidecar = parse_object(read_file(self.sidecar))
-        if sidecar.get("args") != [str(self.runtime("antigravity") / "bridge.py")]:
+        script = self.runtime("antigravity") / "bridge.py"
+        args = [*win_jobs.python_flags(), str(script)] if WINDOWS else [str(script)]
+        if (sidecar.get("args") != args or
+                (WINDOWS and sidecar.get("command") != sys.executable)):
             raise SetupError("Antigravity's sidecar no longer points to the managed bridge.")
 
     def gui_check(self, agents):
+        if WINDOWS:
+            if self.scheduler is None and any(JOBS[agent] for agent in agents):
+                self.scheduler = win_jobs.Scheduler()
+            return
         if any(JOBS[agent] for agent in agents) and command([LAUNCHCTL, "print", self.domain]).returncode:
             raise SetupError("Open a Terminal in your signed-in macOS desktop session and retry.")
 
     def helper(self, path, args, description):
-        result = command([sys.executable, "-B", str(path), *args], timeout=600)
+        flags = win_jobs.python_flags() if WINDOWS else ["-B"]
+        result = command([sys.executable, *flags, str(path), *args], timeout=600)
         if result.returncode:
             lines = result.stderr.strip().splitlines()
             # These project helpers emit one deliberately sanitized diagnostic line.
@@ -365,13 +434,13 @@ class Installer:
         if agent == "claude":
             self.helper(self.root / "ccask/setup_claude.py", ["--check"], "Claude setup check")
             return
-        for filename in SOURCES[agent]:
-            if not (self.root / agent / filename).is_file():
+        for filename in self.source_names(agent):
+            if not self.source_path(agent, filename).is_file():
                 raise SetupError(f"Required source file is missing: {agent}/{filename}.")
         self.transport_source(agent, 1, "ExampleSetupBot")
         if agent == "codex":
             self.helper(self.root / "codex/bootstrap.py", ["--check"], "Codex bootstrap check")
-        elif not any((parent / name).is_dir()
+        elif not WINDOWS and not any((parent / name).is_dir()
                      for parent in (Path("/Applications"), self.home / "Applications")
                      for name in ("Antigravity.app", "Antigravity Desktop.app")):
             print("antigravity: desktop app not found in Applications. Install or locate it before starting the sidecar.")
@@ -394,14 +463,24 @@ class Installer:
         self.gui_check(agents)
         for agent in agents:
             self.guard(agent)
-            if agent not in self.records and agent in KEYCHAIN_SERVICES:
+            if not WINDOWS and agent not in self.records and agent in KEYCHAIN_SERVICES:
                 self.require_empty_keychain(agent)
         for agent in agents:
             identity = self.records.get(agent)
             if identity is not None and identity["stage"] != "verified":
                 print(f"{agent}: already paired.")
                 continue
-            if identity is not None:
+            if WINDOWS and identity is not None:
+                if path_exists(winbridge.token_path(agent, self.home)):
+                    self.verify_token(agent, winbridge.read_token(agent, self.home))
+                    if agent == "claude":
+                        self.windows_claude_config(identity)
+                    self.check_pairing(agent)
+                    identity["stage"] = "paired"
+                    self.save_records()
+                    print(f"{agent}: paired.")
+                    continue
+            elif identity is not None:
                 if ((agent == "claude" and path_exists(self.claude_config)) or
                         (agent in KEYCHAIN_SERVICES and self.keychain_token(agent, identity))):
                     self.check_pairing(agent)
@@ -420,7 +499,12 @@ class Installer:
                 self.save_records()
             elif any(identity[key] != value for key, value in bot.items()):
                 raise SetupError("An interrupted pairing can only resume with the same bot.")
-            if agent == "claude":
+            if WINDOWS:
+                winbridge.save_token(agent, token, self.home)
+                if agent == "claude":
+                    self.windows_claude_config(identity)
+                self.check_pairing(agent)
+            elif agent == "claude":
                 config = {"bot_token": token, "chat_id": identity["owner_id"],
                           "wait_timeout_sec": 7200, "auto_away_idle_min": 5}
                 write_file(self.claude_config, json_bytes(config))
@@ -444,14 +528,29 @@ class Installer:
         record = self.records[agent]
         if agent == "claude":
             config = parse_object(read_file(self.claude_config, private=True))
-            token = config.get("bot_token")
             if type(config.get("chat_id")) is not int or config["chat_id"] != record["owner_id"]:
                 raise SetupError("The ccask configuration belongs to a different Telegram owner.")
+            if WINDOWS and "bot_token" in config:
+                raise SetupError("Windows uses DPAPI for the Claude token. The existing ccask configuration contains a bot token.")
+        if WINDOWS:
+            token = winbridge.read_token(agent, self.home)
+        elif agent == "claude":
+            token = config.get("bot_token")
         else:
             token = self.keychain_token(agent, record)
+        self.verify_token(agent, token)
+
+    def verify_token(self, agent, token):
+        record = self.records[agent]
         if (not isinstance(token, str) or not BOT_TOKEN.fullmatch(token) or
                 token.split(":", 1)[0] != str(record["bot_id"])):
             raise SetupError(f"The configured {agent} token does not match its paired bot.")
+
+    def windows_claude_config(self, identity):
+        if path_exists(self.claude_config):
+            return  # check_pairing validates an existing file without changing its settings.
+        config = {"chat_id": identity["owner_id"], "wait_timeout_sec": 7200, "auto_away_idle_min": 5}
+        write_file(self.claude_config, json_bytes(config))
 
     def transport_source(self, agent, owner_id, username):
         source = (self.root / agent / "telegram_transport.py").read_text(encoding="utf-8")
@@ -464,13 +563,13 @@ class Installer:
 
     def install_sources(self, agent, record):
         changed = False
-        for filename in SOURCES[agent]:
+        for filename in self.source_names(agent):
             destination = self.runtime(agent) / filename
             self.safe_path(destination)
             if filename == "telegram_transport.py":
                 data = self.transport_source(agent, record["owner_id"], record["username"])
             else:
-                data = (self.root / agent / filename).read_bytes()
+                data = self.source_path(agent, filename).read_bytes()
             previous = read_file(destination) if path_exists(destination) else None
             if previous != data:
                 write_file(destination, data, previous=previous)
@@ -478,6 +577,9 @@ class Installer:
         return changed
 
     def install_job(self, agent, label, script, args):
+        if WINDOWS:
+            self.scheduler.install(label, self.runtime(agent), script, args)
+            return
         path = self.plist(label)
         runtime = self.runtime(agent)
         job = {
@@ -526,7 +628,7 @@ class Installer:
             return
         config.setdefault("sidecars", {}).setdefault("telegram-bridge", {})["enabled"] = enabled
         mode = stat.S_IMODE(self.anti_config.stat().st_mode) if previous is not None else 0o600
-        write_file(self.anti_config, json_bytes(config), mode=mode, previous=previous)
+        write_file(self.anti_config, json_bytes(config), mode=mode, previous=previous, private_parent=False)
 
     def install(self, agents):
         self.gui_check(agents)
@@ -551,9 +653,11 @@ class Installer:
             if agent == "codex":
                 self.helper(self.runtime(agent) / "bootstrap.py", [], "Codex queue initialization")
             if agent == "antigravity":
+                script = str(self.runtime(agent) / "bridge.py")
+                args = [*win_jobs.python_flags(), script] if WINDOWS else [script]
                 sidecar = json_bytes({
                     "display_name": "Telegram Bridge", "description": "Private Telegram bridge for Antigravity.",
-                    "command": sys.executable, "args": [str(self.runtime(agent) / "bridge.py")],
+                    "command": sys.executable, "args": args,
                     "restart_policy": "always",
                 })
                 previous = read_file(self.sidecar) if path_exists(self.sidecar) else None
@@ -599,7 +703,10 @@ class Installer:
                 self.configure_sidecar(False)
                 print("antigravity: disabled. Restart Antigravity Desktop to stop the sidecar.")
                 continue
-            for label, *_ in reversed(JOBS[agent]):
+            for label, script, *args in reversed(JOBS[agent]):
+                if WINDOWS:
+                    self.scheduler.stop(label, self.runtime(agent), script, args)
+                    continue
                 if not path_exists(self.plist(label)):
                     continue
                 target = f"{self.domain}/{label}"
@@ -607,7 +714,8 @@ class Installer:
                     raise SetupError(f"Could not disable managed service {label}.")
                 if self.job_state(label, managed=True) and command([LAUNCHCTL, "bootout", target]).returncode:
                     raise SetupError(f"Could not stop managed service {label}.")
-            print(f"{agent}: managed launch agents stopped.")
+            platform_jobs = "Windows tasks" if WINDOWS else "launch agents"
+            print(f"{agent}: managed {platform_jobs} stopped.")
             if agent == "claude":
                 print("Claude Code hooks are still installed and can use the bot when invoked.")
 
@@ -621,8 +729,11 @@ def main(argv=None):
         parser.error("each agent must be codex, claude or antigravity")
     agents = tuple(dict.fromkeys(args.agents)) if args.agents else AGENTS
     try:
-        if sys.platform != "darwin" or sys.version_info < (3, 12) or os.geteuid() == 0:
-            raise SetupError("Run this setup on macOS with Python 3.12 or later as your own user.")
+        if sys.platform not in ("darwin", "win32") or sys.version_info < (3, 12) or (
+                not WINDOWS and os.geteuid() == 0):
+            raise SetupError("Run this setup on macOS or Windows with Python 3.12 or later as your own user.")
+        if WINDOWS and winbridge is None:
+            raise SetupError("Install the Windows dependencies with python -m pip install -r requirements-windows.txt.")
         installer = Installer(Path.home())
         if args.action in ("pair", "install", "stop"):
             with installer.lock():
@@ -634,8 +745,11 @@ def main(argv=None):
         return 0
     except SetupError as error:
         print(error, file=sys.stderr)
-    except (OSError, ValueError, EOFError, plistlib.InvalidFileException, ExpatError):
-        print("Setup could not read or write a local file. Check its format, ownership and permissions.", file=sys.stderr)
+    except (OSError, ValueError, EOFError, plistlib.InvalidFileException, ExpatError) as error:
+        if WINDOWS and winbridge is not None and isinstance(error, win_jobs.JobError):
+            print(error, file=sys.stderr)
+        else:
+            print("Setup could not read or write a local file. Check its format, ownership and permissions.", file=sys.stderr)
     except KeyboardInterrupt:
         print("Setup cancelled.", file=sys.stderr)
     return 1

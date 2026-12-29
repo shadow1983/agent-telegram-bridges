@@ -2,7 +2,6 @@
 
 import argparse
 import errno
-import fcntl
 import json
 import os
 import select
@@ -11,6 +10,11 @@ import sys
 import threading
 import time
 from pathlib import Path
+
+if os.name == "nt":
+    import winbridge as fcntl
+else:
+    import fcntl
 
 from antigravity_client import MAX_TRANSCRIPT_LINE_BYTES, AntigravityClient, AntigravityError
 from store import DEFAULT_STATE, Store, ensure_private_dir, verify_private_fd
@@ -152,13 +156,14 @@ def acquire_lock_with_retry(
 
 
 class ParentDeathWatcher:
-    """Watch parent PID via macOS kqueue NOTE_EXIT with ppid polling fallback."""
+    """Stop the bridge when its supervising process exits."""
 
     def __init__(self, on_parent_exit, ppid_fn=os.getppid, poll_interval=1.0):
         self._on_parent_exit = on_parent_exit
         self._ppid_fn = ppid_fn
         self._poll_interval = max(0.01, float(poll_interval))
         self._initial_ppid = self._ppid_fn()
+        self._parent_start = None
         self._stop_event = threading.Event()
         self._thread = None
         self._fired = False
@@ -183,6 +188,14 @@ class ParentDeathWatcher:
             self._stop_event.wait(self._poll_interval)
 
     def _run(self):
+        if os.name == "nt":
+            # Windows retains the original getppid() even after exit and may reuse that PID.
+            while not self._stop_event.is_set():
+                if fcntl.process_start(self._initial_ppid) != self._parent_start:
+                    self._fire_exit()
+                    return
+                self._stop_event.wait(self._poll_interval)
+            return
         kq = None
         try:
             kq = select.kqueue()
@@ -228,10 +241,16 @@ class ParentDeathWatcher:
             self._poll_fallback()
 
     def start(self):
-        """Start watching parent PID if not already orphaned (ppid > 1)."""
-        if self._initial_ppid <= 1 or self._thread is not None:
+        if self._thread is not None:
             return
         self._stop_event.clear()
+        if os.name == "nt":
+            self._parent_start = fcntl.process_start(self._initial_ppid) if self._initial_ppid > 1 else None
+            if self._parent_start is None:
+                self._fire_exit()
+                return
+        elif self._initial_ppid <= 1:
+            return
         self._thread = threading.Thread(
             target=self._run,
             name="parent-death-watcher",
@@ -240,7 +259,7 @@ class ParentDeathWatcher:
         self._thread.start()
 
     def stop(self):
-        """Stop the watcher thread and wait briefly for kqueue cleanup."""
+        """Stop and join the watcher thread."""
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=max(2.0, self._poll_interval + 1.0))
@@ -1492,6 +1511,8 @@ def configure_menu(telegram):
 
 def main():
     """CLI entrypoint for the single-instance Antigravity Telegram bridge."""
+    if os.name == "nt":
+        fcntl.ensure_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE, help="Private state directory")
     args = parser.parse_args()
@@ -1500,7 +1521,8 @@ def main():
         require_configuration()
     except RuntimeError as error:
         sys.exit(str(error))
-    os.umask(0o077)
+    if os.name != "nt":
+        os.umask(0o077)
     try:
         state_dir = ensure_private_dir(args.state)
     except RuntimeError as err:
@@ -1508,11 +1530,14 @@ def main():
 
     lock_path = state_dir / "bridge.lock"
     try:
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        if os.name == "nt":
+            lock_fd = fcntl.open_lock(lock_path)
+        else:
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     except OSError as err:
         sys.exit(f"Lock file cannot be opened safely: {err}")
     exit_code = 0
-    with os.fdopen(lock_fd, "w") as lock_file:
+    with os.fdopen(lock_fd, "r+b" if os.name == "nt" else "w") as lock_file:
         try:
             verify_private_fd(lock_file.fileno(), "Lock file")
         except RuntimeError as err:
@@ -1521,6 +1546,13 @@ def main():
         client = AntigravityClient()
         if not client.ls_address:
             sys.exit("ANTIGRAVITY_LS_ADDRESS is not configured; launch via Antigravity sidecar")
+        if os.name == "nt":
+            if not client.csrf_token:
+                sys.exit("ANTIGRAVITY_CSRF_TOKEN is not configured; launch via Antigravity sidecar")
+            try:
+                client.validate_sidecar()
+            except AntigravityError as error:
+                sys.exit(str(error))
 
         running = True
         parent_exited = False
@@ -1549,7 +1581,10 @@ def main():
             if not acquired:
                 sys.exit("Another Antigravity Telegram bridge holds the lock")
 
-            token = read_token()
+            try:
+                token = read_token()
+            except RuntimeError as error:
+                sys.exit(str(error))
             if parent_exited or not running:
                 return
             extra_secrets = (client.csrf_token,) if client.csrf_token else ()

@@ -1,10 +1,10 @@
-# Telegram bridges for local agents on Mac
+# Telegram bridges for local agents on macOS and Windows
 
-Connect private Telegram chats to Codex Desktop, Claude Code, and Antigravity Desktop on your Mac. Install any combination of the three. Each bridge runs under your macOS account and needs its own new bot.
+Connect private Telegram chats to Codex Desktop, Claude Code, and Antigravity Desktop on your computer. Install any combination of the three. Each bridge runs under your signed-in account and needs its own new bot.
 
 ## Get started with an agent
 
-Open the [setup prompt](AGENT_PROMPT.md), paste it into your local agent, and choose your bridges. The prompt includes the HTTPS clone step and works before you download this repository. Enter bot tokens yourself in a separate local Terminal.
+Open the [setup prompt](AGENT_PROMPT.md), paste it into your local agent, and choose your bridges. The prompt includes the HTTPS clone step and works before you download this repository. Enter bot tokens yourself in a separate local Terminal or PowerShell window.
 
 ## What each bridge supports
 
@@ -18,15 +18,27 @@ The public bridge interface is in English. Messages from your own sessions remai
 
 ## Before you begin
 
+These instructions support macOS and native Windows 10 or 11. Windows support is a preview. Live Windows GUI tests and tests with real credentials have not been performed. WSL is not supported.
+
+### macOS
+
 - Sign in to a macOS desktop session. Keep the Mac awake and online while the bridges are in use.
 - Use a stable installation of Python 3.12 or newer that remains available after a restart. Check `python3 --version` and `command -v python3`. If `python3` is not the stable installation, substitute its absolute path in the commands below. No pip, sudo, or separate server is required.
 - Install and open each selected application under your own account. For Codex Desktop, open a project in the sidebar and complete a task in its chat. Compatible local Desktop databases and the bundled CLI are required. Only one account's eligible sidebar chats are covered, and internal database schemas may change.
 - For Claude Code, make sure `claude` is available on PATH and your version supports user plugins and hook modules. Reopen sessions after installation to load the plugin.
 - For Antigravity, use Desktop with sidecar support. Restart Desktop after installation or stopping and approve the sidecar permission yourself if prompted.
 
+### Windows preview
+
+- Sign in to your Windows desktop account and keep the computer awake and online. Run PowerShell as your own user. Administrator access and execution policy changes are unnecessary.
+- Install regular 64-bit CPython 3.12 with the Python launcher and `pythonw.exe`. Create a virtual environment in a stable local directory as shown below. Keep that exact Python and environment path for reinstall, status, and stop. If it is moved, restore the original interpreter at its exact path to manage existing tasks.
+- Install and sign in to each selected application. Codex requires a supported local Codex Desktop database schema and its bundled CLI. Open a project and complete a chat task first.
+- Claude Code requires a modern native `claude.exe` that supports plugins and the hook `args` execution form. Version 2.1.330 is a reference, not a compatibility guarantee. Reopen sessions after installation.
+- Antigravity requires signed-in Desktop with a supervised sidecar, its sidecar environment, and `agentapi`. Preflight checks files only and cannot establish that the sidecar works. Restart Desktop after installation or stopping, and approve any sidecar permission yourself.
+
 Automatic notifications may include excerpts of final answers and questions from eligible local chats across projects. Incoming Telegram requests can trigger actions with the selected session's permissions. The paired Telegram account owner has access. Consider your project privacy and permissions before enabling a bridge. The bridges do not grant extra permissions. Do not send secrets in Telegram.
 
-## Install manually
+## Install manually on macOS
 
 Clone over HTTPS and check your system from the repository root.
 
@@ -66,11 +78,45 @@ python3 -B install.py install codex
 python3 -B install.py status codex
 ```
 
+## Install manually on Windows preview
+
+In PowerShell 5.1 or newer, clone the repository and create the stable environment. The commands require Git and the Python launcher on PATH.
+
+```powershell
+git clone https://github.com/shadow1983/agent-telegram-bridges.git
+Set-Location -LiteralPath .\agent-telegram-bridges
+py -3.12 -m venv "$env:LOCALAPPDATA\agent-telegram-bridges\venv"
+& "$env:LOCALAPPDATA\agent-telegram-bridges\venv\Scripts\python.exe" -m pip install -r .\requirements-windows.txt
+& "$env:LOCALAPPDATA\agent-telegram-bridges\venv\Scripts\python.exe" -X utf8 -B .\install.py check
+```
+
+Add selected bridge names to each installer command, for example `codex` or `codex claude`. Omitting names selects all three. Stop and investigate any unmet prerequisite or unmanaged installation diagnostic.
+
+Create a separate new bot for each selected bridge with `/newbot` in [BotFather](https://t.me/BotFather). Do not press Start before the pairing challenge. Run pairing yourself in PowerShell and enter each token at the hidden prompt. Never share tokens with an agent or put them in chats, files, arguments, or shell history.
+
+```powershell
+& "$env:LOCALAPPDATA\agent-telegram-bridges\venv\Scripts\python.exe" -X utf8 -B .\install.py pair
+& "$env:LOCALAPPDATA\agent-telegram-bridges\venv\Scripts\python.exe" -X utf8 -B .\install.py install
+& "$env:LOCALAPPDATA\agent-telegram-bridges\venv\Scripts\python.exe" -X utf8 -B .\install.py status
+```
+
+Open each one-time link privately and press Start using the same Telegram account for every selected bot. Do not forward the link or submit the challenge through another bot. Follow the diagnostic if pairing expires or fails. A new bot may be needed. Each bot must have only one poller. If Telegram reports 409, find the duplicate process while preserving queues.
+
+Codex and Claude run as current-user scheduled tasks. Antigravity Desktop supervises its sidecar. The status command reports its configuration. Reopen Claude sessions and restart Antigravity Desktop after installation.
+
+To stop, use the same environment and optional bridge names from the repository root.
+
+```powershell
+& "$env:LOCALAPPDATA\agent-telegram-bridges\venv\Scripts\python.exe" -X utf8 -B .\install.py stop
+```
+
+Restart Antigravity Desktop after stopping. Claude hooks and the plugin remain installed and hooks can still send messages when invoked. Windows protects all bridge bot tokens with DPAPI in the user's profile. Do not move authentication data or manually wipe queues to recover from an error.
+
 ## Try it
 
 Open a live chat or session in each selected application. In the corresponding private bot chat, send `/help`, select a target, and manually ask “What is 17 + 25?” Check that the request appears in the intended application and the answer, 42, returns to Telegram. If a request has an unknown outcome, inspect the application chat before repeating it.
 
-## Stop, update, and recover
+## Stop, update, and recover on macOS
 
 Stop the selected bridges by adding their names or omit names to stop all three.
 
@@ -88,7 +134,7 @@ Installer configuration is in `~/.config/agent-telegram-bridges/`, Claude config
 
 Do not delete queues, configuration, or history to resolve an error. If the installer reports a state mismatch, stop and restore the relevant files from backup or investigate its diagnostic without publishing secrets.
 
-Run isolated unit suites from the repository root. These do not replace manual checks in the applications and Telegram.
+On macOS, run isolated unit suites from the repository root. These do not replace manual checks in the applications and Telegram.
 
 ```sh
 python3 -B -m unittest discover -s tests

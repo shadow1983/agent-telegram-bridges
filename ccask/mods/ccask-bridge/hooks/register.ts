@@ -93,18 +93,24 @@ async function guarded($: EngineInterface, work: () => Promise<void>) {
 async function stateDir($: EngineInterface) {
   if (INSTALL_HOME === undefined) {
     const config = await $.env.get('CCASK_CONFIG')
-    if (config?.startsWith('/')) return config.slice(0, config.lastIndexOf('/'))
+    if (config && (config.startsWith('/') || windowsPath(config))) {
+      const path = normalizedPath(config)
+      return path.slice(0, path.lastIndexOf('/'))
+    }
   }
 
   return `${await homeDir($)}/.config/ccask`
 }
 
 async function homeDir($: EngineInterface) {
-  const home = INSTALL_HOME ?? await $.env.get('HOME')
-  if (!home) throw new Error('HOME is not set')
+  const home = INSTALL_HOME ?? ((await $.env.get('HOME')) || (await $.env.get('USERPROFILE')))
+  if (!home) throw new Error('The home directory is unavailable')
 
-  return home
+  return normalizedPath(home)
 }
+
+const windowsPath = (path: string) => /^[a-z]:[\\/]|^\\\\|^\/\//i.test(path)
+const normalizedPath = (path: string) => windowsPath(path) ? path.replace(/\\/g, '/') : path
 
 // Claude Code 2.1.330 does not expose these engine methods.
 type FsMutations = {
@@ -123,7 +129,13 @@ async function run($: EngineInterface, argv: string[], timeoutMs?: number) {
   if (exitCode !== 0) throw new Error(`${argv[0]}: ${stderr}`)
 }
 
+async function runWindowsFiles($: EngineInterface, operation: string, paths: string[]) {
+  const script = `${await homeDir($)}/.claude/hooks/ccask_files.py`
+  await run($, [PYTHON, '-X', 'utf8', '-B', script, operation, ...paths], MKDIR_MS)
+}
+
 async function rename($: EngineInterface, from: string, to: string) {
+  if (windowsPath(from)) return runWindowsFiles($, 'rename', [from, to])
   try {
     await ($.fs as EngineInterface['fs'] & FsMutations).rename(from, to)
   } catch (error) {
@@ -133,6 +145,7 @@ async function rename($: EngineInterface, from: string, to: string) {
 }
 
 async function remove($: EngineInterface, path: string) {
+  if (windowsPath(path)) return runWindowsFiles($, 'remove', [path])
   try {
     await ($.fs as EngineInterface['fs'] & FsMutations).remove(path)
   } catch (error) {
@@ -183,7 +196,8 @@ async function initialTitle($: EngineInterface) {
 /** Message texts pass through these: private, as ensure_dir in ccask_common.py makes them. */
 async function makeFolders($: EngineInterface, dir: string) {
   const folders = ['sessions', 'outbox', 'delivered'].map(name => `${dir}/${name}`)
-  await run($, ['mkdir', '-p', '-m', '700', ...folders], MKDIR_MS)
+  if (windowsPath(dir)) await runWindowsFiles($, 'mkdir', folders)
+  else await run($, ['mkdir', '-p', '-m', '700', ...folders], MKDIR_MS)
   hasFolders = true
 }
 
@@ -317,7 +331,7 @@ async function publish($: EngineInterface, dir: string, sessionId: string) {
     key: keyOf(sessionId),
     title: record.title,
     cwd,
-    project: cwd.split('/').filter(Boolean).at(-1) ?? '',
+    project: normalizedPath(cwd).split('/').filter(Boolean).at(-1) ?? '',
     surface: surfaces[0] ?? null,
     state,
     state_since: record.stateSince,
@@ -446,7 +460,8 @@ async function send(
   // A failed run leaves the file, and the daemon sweeps the outbox.
   void guarded($, async () => {
     const script = `${await homeDir($)}/.claude/hooks/ccask_send.py`
-    await $.process.run([PYTHON, '-B', script, '--outbox', `${outbox}/${name}`], {
+    const flags = windowsPath(script) ? ['-X', 'utf8', '-B'] : ['-B']
+    await $.process.run([PYTHON, ...flags, script, '--outbox', `${outbox}/${name}`], {
       timeoutMs: 120_000,
     })
   })

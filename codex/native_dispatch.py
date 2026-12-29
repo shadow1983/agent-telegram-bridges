@@ -10,6 +10,9 @@ import secrets
 import sqlite3
 import sys
 
+if os.name == "nt":
+    import winbridge
+
 from native_content import decision_text, format_reply, public_item, safe_title
 from native_queue import Queue, STATE
 from telegram_transport import OWNER_ID, require_configuration
@@ -129,6 +132,8 @@ def claim(queue, scope, id, thread_id, host_id, baseline, *, transport="codex_ap
                  "prompt_variant": _PROMPT_VARIANT}
         if transport == "app_server":
             proof["sender_pid"] = os.getpid()
+            if os.name == "nt":
+                proof["sender_start"] = winbridge.process_start(proof["sender_pid"])
         if queue.claim(id, proof) is None:
             return None
     result = {"id": id, "thread_id": thread_id, "host_id": host_id,
@@ -203,6 +208,12 @@ def orphaned_sender(proof):
     pid = proof.get("sender_pid")
     if proof.get("transport") != "app_server" or type(pid) is not int or not 0 < pid < 2**31:
         return False
+    if os.name == "nt":
+        if not winbridge.process_alive(pid):
+            return True
+        expected = proof.get("sender_start")
+        actual = winbridge.process_start(pid) if isinstance(expected, str) else None
+        return actual is not None and actual != expected
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -456,7 +467,8 @@ def main(argv=None):
     except RuntimeError as error:
         print(str(error), file=sys.stderr)
         return 1
-    os.umask(0o077)
+    if os.name != "nt":
+        os.umask(0o077)
     try:
         from native_alerts import current_routes
 

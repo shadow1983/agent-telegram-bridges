@@ -9,11 +9,19 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+if os.name == "nt":
+    import winbridge
+
 DEFAULT_STATE = Path.home() / ".local/state/antigravity-telegram-bridge"
 
 
 def ensure_private_dir(path):
-    """Create path if missing and verify it is a real directory owned by uid with 0700 perms."""
+    """Create and verify a private directory."""
+    if os.name == "nt":
+        try:
+            return winbridge.private_dir(path)
+        except OSError:
+            raise RuntimeError("Antigravity state directory must be private.") from None
     target = Path(path)
     try:
         pre_stat = os.lstat(target)
@@ -33,10 +41,16 @@ def ensure_private_dir(path):
 
 
 def verify_private_fd(fd, label="File"):
-    """Verify an open file descriptor refers to a regular file owned by uid with 0600 perms."""
+    """Verify an open file descriptor refers to a private regular file."""
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
         raise RuntimeError(f"{label} must be a regular file")
+    if os.name == "nt":
+        try:
+            winbridge.verify_private(fd)
+        except OSError:
+            raise RuntimeError(f"{label} must be private.") from None
+        return
     if st.st_uid != os.getuid():
         raise RuntimeError(f"{label} must be owned by current user")
     if st.st_mode & 0o077:
@@ -44,14 +58,19 @@ def verify_private_fd(fd, label="File"):
 
 
 class Store:
-    """Durable private SQLite state store with 0700/0600 filesystem enforcement."""
+    """Durable private SQLite state store."""
 
     def __init__(self, state_dir=DEFAULT_STATE):
         self.state_dir = ensure_private_dir(state_dir)
 
         self.db_path = self.state_dir / "state.sqlite3"
         try:
-            fd = os.open(self.db_path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
+            if os.name == "nt":
+                winbridge.verify_path(self.db_path)
+                flags = os.O_BINARY
+            else:
+                flags = os.O_NOFOLLOW
+            fd = os.open(self.db_path, os.O_CREAT | os.O_RDONLY | flags, 0o600)
         except OSError as err:
             raise RuntimeError(f"State database cannot be opened safely: {err}") from None
         with os.fdopen(fd, "rb") as handle:

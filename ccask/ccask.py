@@ -33,14 +33,12 @@ with code 0 so the Claude Code session can continue.
 """
 
 from contextlib import closing
-import fcntl
 import hashlib
 import json
 import os
 import pathlib
 import re
 import sqlite3
-import subprocess
 import sys
 import time
 import urllib.error
@@ -49,6 +47,7 @@ import urllib.request
 import ccask_common as common
 from telegram_content import DEFAULT_TITLE, _body, decision_text, format_notification, public_item, safe_title
 
+fcntl = common.fcntl
 CONFIG = common.config_path()
 LOCK = common.shared_lock_path()
 # Listener registrations and the spool used to hand off updates.
@@ -101,16 +100,7 @@ class MessageRejected(Exception):
 
 
 def idle_seconds():
-    """Return seconds of keyboard and mouse inactivity on macOS, or None if unknown."""
-    try:
-        out = subprocess.run(
-            [IOREG, "-c", "IOHIDSystem"],
-            capture_output=True, text=True, timeout=3,
-        ).stdout
-        found = re.findall(r'"HIDIdleTime"\s*=\s*(\d+)', out)
-        return min(int(ns) for ns in found) / 1e9
-    except Exception:
-        return None
+    return common.idle_seconds(IOREG)
 
 
 def auto_threshold_sec(cfg):
@@ -155,7 +145,7 @@ def came_back():
 def notify_on():
     """Return whether notifications are on, defaulting to on if reading fails."""
     try:
-        return json.loads(NOTIFY.read_text())["on"] is not False
+        return json.loads(NOTIFY.read_text(encoding="utf-8"))["on"] is not False
     except Exception:
         return True
 
@@ -176,37 +166,6 @@ def wait_for_lock(fd, deadline, should_abort=never):
             time.sleep(2)
 
 
-def proc_start(pid):
-    """Return the process start time as in ccask_common.py, or None if unknown."""
-    try:
-        with open(f"/proc/{int(pid)}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()[19]
-    except Exception:
-        pass
-    try:
-        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(int(pid))],
-                             capture_output=True, text=True, timeout=3).stdout.strip()
-        return out or None
-    except Exception:
-        return None
-
-
-def registration_live(info):
-    """Check that the PID is live and still belongs to the registered process."""
-    if not isinstance(info, dict) or "start" not in info:
-        return False
-    try:
-        os.kill(int(info["pid"]), 0)
-    except PermissionError:
-        pass
-    except Exception:
-        return False
-    if info["start"] is None:
-        return True
-    now = proc_start(info["pid"])
-    return now is None or now == info["start"]
-
-
 def listeners_running():
     """Check for live or recently exited listeners, and remove dead registrations.
 
@@ -216,10 +175,10 @@ def listeners_running():
     try:
         for reg in LISTENERS.glob("*.json"):
             try:
-                info = json.loads(reg.read_text())
+                info = json.loads(reg.read_text(encoding="utf-8"))
             except Exception:
                 info = None
-            if registration_live(info):
+            if common.registration_live(info):
                 found = True
             else:
                 reg.unlink(missing_ok=True)
@@ -228,7 +187,7 @@ def listeners_running():
     if found:
         return True
     try:
-        seen = json.loads(SEEN.read_text())
+        seen = json.loads(SEEN.read_text(encoding="utf-8"))
         return any(isinstance(t, (int, float)) and t > time.time() - LISTENER_GRACE
                    for t in seen.values())
     except Exception:
@@ -238,13 +197,8 @@ def listeners_running():
 def spool(upd):
     """Save updates unrelated to the question for listeners to handle."""
     try:
-        SPOOL.mkdir(parents=True, exist_ok=True, mode=0o700)
         uid = int(upd["update_id"])
-        tmp = SPOOL / f".{uid}.{os.getpid()}.tmp"
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(upd, f, ensure_ascii=False)
-        os.replace(tmp, SPOOL / f"{uid}.json")
+        common.write_json(SPOOL / f"{uid}.json", upd)
     except Exception:
         pass
 
@@ -493,41 +447,41 @@ def ask(bot, question, deadline, project, should_abort=never, claim=()):
 def answer_questions(bot, questions, project, wait, should_abort, claim):
     """Ask PreToolUse questions in Telegram and return answers to Claude Code."""
     try:
-        LOCK.parent.mkdir(parents=True, exist_ok=True)
-        lock_fd = os.open(str(LOCK), os.O_CREAT | os.O_RDWR, 0o600)
-        acquired = wait_for_lock(lock_fd, time.time() + wait, should_abort)
+        lock_fd = common.open_lock(LOCK)
     except OSError:
         release_event(claim)
         raise
-    if not acquired:
-        release_event(claim)
-        bail()                          # The lock wait expired or the user returned.
-
-    # The configured answer timeout begins when the bot lock is acquired.
-    deadline = time.time() + wait
-
     try:
-        bot.drain()
-    except Exception:
-        release_event(claim)
-        raise
+        if not wait_for_lock(lock_fd, time.time() + wait, should_abort):
+            release_event(claim)
+            bail()                      # The lock wait expired or the user returned.
 
-    answers = {}
-    for question in questions:
-        answer = ask(bot, question, deadline, project, should_abort, claim)
-        claim = ()                      # The first question was already shown.
-        if answer is None:
-            bail()                      # The terminal handles the entire question set.
-        answers[question["question"]] = answer
+        # The configured answer timeout begins when the bot lock is acquired.
+        deadline = time.time() + wait
+        try:
+            bot.drain()
+        except Exception:
+            release_event(claim)
+            raise
 
-    bot.confirm()
-    print(json.dumps({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "allow",
-            "updatedInput": {"answers": answers},
-        }
-    }, ensure_ascii=False))
+        answers = {}
+        for question in questions:
+            answer = ask(bot, question, deadline, project, should_abort, claim)
+            claim = ()                  # The first question was already shown.
+            if answer is None:
+                bail()                  # The terminal handles the entire question set.
+            answers[question["question"]] = answer
+
+        bot.confirm()
+        print(json.dumps({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow",
+                "updatedInput": {"answers": answers},
+            }
+        }, ensure_ascii=False))
+    finally:
+        os.close(lock_fd)
 
 
 def block_text(content):
@@ -645,9 +599,12 @@ def claim_event(event, kind, identity, text):
     key = hashlib.sha256(json.dumps(parts).encode()).hexdigest()
     marker = "" if identity else digest
     now = time.time()
-    fd = os.open(EVENTS, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
+    if common.WINDOWS:
+        fd = common.open_windows_private(EVENTS, os.O_CREAT | os.O_RDONLY)
+    else:
+        fd = os.open(EVENTS, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "rb") as f:
-        if os.fstat(f.fileno()).st_mode & 0o077:
+        if not common.WINDOWS and os.fstat(f.fileno()).st_mode & 0o077:
             raise ValueError("Notification state must be private")
     with closing(sqlite3.connect(EVENTS, timeout=2)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS events (key TEXT UNIQUE, digest TEXT NOT NULL, at REAL NOT NULL)")
@@ -692,10 +649,10 @@ def mirror(bot, text):
 def mirror_detached(bot, text, event, project, claim):
     """Run mirror() and remember() in a detached child so the hook can return.
 
-    Fall back to the current process if fork fails.
+    Use the current process on Windows or if fork fails.
     """
     try:
-        pid = os.fork()
+        pid = None if common.WINDOWS else os.fork()
     except OSError:
         pid = None
     if pid:
@@ -724,7 +681,7 @@ def mirror_detached(bot, text, event, project, claim):
 def registration(event):
     """Return the live module registration for this session, or an empty dict."""
     try:
-        info = json.loads((SESSIONS / f"{event['session_id']}.json").read_text())
+        info = json.loads((SESSIONS / f"{event['session_id']}.json").read_text(encoding="utf-8"))
         return info if abs(time.time() - info["heartbeat"]) <= SESSION_LIVE else {}
     except Exception:
         return {}
@@ -766,23 +723,19 @@ def remember(message_id, event, project):
             name = re.sub(r"[^\w.-]", "_", project.strip())
             if not name.strip("."):
                 return
-            entry = {"project": "_" + name[1:] if name[0] == "." else name, "mirror": True}
+            entry = {"project": common.safe_project(name), "mirror": True}
         now = time.time()
-        fd = os.open(str(SENT.with_name("sent.lock")), os.O_CREAT | os.O_RDWR, 0o600)
+        fd = common.open_lock(SENT.with_name("sent.lock"))
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
-                sent = json.loads(SENT.read_text())
+                sent = json.loads(SENT.read_text(encoding="utf-8"))
             except Exception:
                 sent = {}
             sent = {k: v for k, v in sent.items()
                     if isinstance(v, dict) and v.get("at", 0) > now - SENT_TTL}
             sent[str(message_id)] = dict(entry, at=now)
-            tmp = SENT.with_name(f".sent.json.{os.getpid()}.tmp")
-            out = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(out, "w") as f:
-                json.dump(sent, f, ensure_ascii=False)
-            os.replace(tmp, SENT)
+            common.write_json(SENT, sent)
         finally:
             os.close(fd)
     except Exception:
@@ -848,7 +801,7 @@ def main():
         if not mode:
             bail()                      # Keep the interaction in the terminal.
 
-    project = os.path.basename(str(event.get("cwd") or "").rstrip("/"))
+    project = pathlib.PurePath(str(event.get("cwd") or "")).name
     name = safe_title(one_line(info, "project") or project)
     title = safe_title(info.get("title"))
     header = name

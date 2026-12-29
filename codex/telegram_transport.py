@@ -1,9 +1,13 @@
 import json
+import os
 import re
 import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+
+if os.name == "nt":
+    import winbridge
 
 OWNER_ID = 0
 BOT_USERNAME = ""
@@ -58,6 +62,11 @@ def require_configuration():
 
 def read_token():
     require_configuration()
+    if os.name == "nt":
+        try:
+            return winbridge.read_token("codex")
+        except OSError:
+            raise RuntimeError("Bot token is unavailable. Run the installer to check Windows pairing.") from None
     try:
         result = subprocess.run(
             ["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", BOT_USERNAME, "-w"],

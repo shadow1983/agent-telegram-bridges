@@ -488,8 +488,17 @@ def upkeep(token, chat_id, gone):
 def away_status():
     """Run ccask_away.py status as a subprocess and return its output if available."""
     try:
-        res = subprocess.run([sys.executable, str(pathlib.Path(__file__).with_name("ccask_away.py")),
-                              "status"], capture_output=True, text=True, timeout=10)
+        script = str(pathlib.Path(__file__).with_name("ccask_away.py"))
+        if common.WINDOWS:
+            python = pathlib.Path(sys.executable)
+            if python.name.lower() == "pythonw.exe":
+                python = python.with_name("python.exe")
+            res = subprocess.run([str(python), "-X", "utf8", "-B", script, "status"],
+                                 capture_output=True, encoding="utf-8", timeout=10,
+                                 creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            res = subprocess.run([sys.executable, script, "status"], capture_output=True,
+                                 text=True, timeout=10)
         return res.stdout.strip()
     except Exception:
         return ""
@@ -521,7 +530,7 @@ class Poller:
         self.notes = set()
         self.unsaved = None                      # Last routed update pending a state write.
         self.errors = {}                         # Retry counts by update ID.
-        self.fd = os.open(str(common.shared_lock_path()), os.O_CREAT | os.O_RDWR, 0o600)
+        self.fd = common.open_lock(common.shared_lock_path())
 
     def close(self):
         os.close(self.fd)
@@ -1067,6 +1076,8 @@ def main(argv=None, out=None):
 
 
 if __name__ == "__main__":
+    if common.WINDOWS:
+        common.fcntl.ensure_stdio()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # Allow registration cleanup.
     try:
         sys.exit(main())

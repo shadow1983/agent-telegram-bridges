@@ -11,8 +11,6 @@ of keyboard and mouse inactivity. The installer sets 5 minutes. The hook uses
 """
 
 import datetime
-import re
-import subprocess
 import sys
 import time
 
@@ -34,19 +32,7 @@ def active_until():
 
 
 def idle_seconds():
-    """Return seconds of keyboard and mouse inactivity on macOS, or None if unknown.
-
-    This matches ccask.py. Each script runs on its own.
-    """
-    try:
-        out = subprocess.run(
-            [IOREG, "-c", "IOHIDSystem"],
-            capture_output=True, text=True, timeout=3,
-        ).stdout
-        found = re.findall(r'"HIDIdleTime"\s*=\s*(\d+)', out)
-        return min(int(ns) for ns in found) / 1e9
-    except Exception:
-        return None
+    return common.idle_seconds(IOREG)
 
 
 def auto_minutes():
@@ -89,7 +75,8 @@ def status():
     if not threshold:
         print("Automatic away mode is off (auto_away_idle_min = 0).")
     elif idle is None:
-        print(f"Automatic away mode is unavailable. Could not read idle time from {IOREG}.")
+        source = "the Windows session" if common.WINDOWS else IOREG
+        print(f"Automatic away mode is unavailable. Could not read idle time from {source}.")
     else:
         print(f"Automatic away mode starts after {mins(threshold)} min of inactivity. "
               f"Idle time is {idle_min} min.")
@@ -104,8 +91,8 @@ def main():
     if cmd == "on":
         minutes = int(sys.argv[2]) if len(sys.argv) > 2 else 240
         until = time.time() + minutes * 60
-        AWAY.parent.mkdir(parents=True, exist_ok=True)
-        AWAY.write_text(str(until))
+        common.ensure_dir(AWAY.parent)
+        AWAY.write_text(str(until), encoding="utf-8")
         print(f"Away until {hhmm(until)}. Claude's messages and questions go to Telegram. "
               "Questions wait for a reply until the configured timeout.")
     elif cmd == "off":

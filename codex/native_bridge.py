@@ -1,13 +1,17 @@
 """The single Telegram poller. The event watcher handles native Codex dispatch."""
 
 import argparse
-import fcntl
 import json
 import os
 import sqlite3
 import sys
 import time
 from pathlib import Path
+
+if os.name == "nt":
+    import winbridge as fcntl
+else:
+    import fcntl
 
 from native_content import safe_title
 from native_dispatch import ACTIVATION_KEY, HISTORY, close_uncertain
@@ -269,15 +273,24 @@ class Bridge:
 def main():
     from native_alerts import current_routes, read_config
 
+    if os.name == "nt":
+        fcntl.ensure_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
     try:
         require_configuration()
     except RuntimeError as error:
         sys.exit(str(error))
-    os.umask(0o077)
-    LOCK.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with LOCK.open("a") as lock:
+    if os.name == "nt":
+        try:
+            handle = os.fdopen(fcntl.open_lock(LOCK), "r+b")
+        except OSError:
+            sys.exit("The Codex Telegram poller lock is not private or could not be opened.")
+    else:
+        os.umask(0o077)
+        LOCK.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        handle = LOCK.open("a")
+    with handle as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

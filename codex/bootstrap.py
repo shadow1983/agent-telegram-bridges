@@ -2,7 +2,6 @@
 
 import argparse
 from contextlib import closing
-import fcntl
 import os
 from pathlib import Path
 import sqlite3
@@ -11,9 +10,19 @@ import sys
 import tempfile
 import time
 
+if os.name == "nt":
+    # The installer runs this preflight directly from the source directory.
+    if not Path(__file__).with_name("winbridge.py").is_file():
+        source_root = Path(__file__).absolute().parent.parent
+        if (source_root / "install.py").is_file() and (source_root / "winbridge.py").is_file():
+            sys.path.insert(1, str(source_root))
+    import winbridge as fcntl
+else:
+    import fcntl
+
 from native_alerts import (
-    CODEX_STATE, VISIBLE_THREADS, eligible_threads, nonempty, private_config_path,
-    read_config, read_only, recent_events, save_config,
+    CODEX_STATE, eligible_threads, nonempty, private_config_path, publish_file,
+    read_config, read_only, recent_events, save_config, sidebar_rows,
 )
 from native_dispatch import ACTIVATION_KEY
 from native_queue import Queue, STATE
@@ -39,7 +48,7 @@ def setup_config(codex_state, config):
     now_ms = time.time_ns() // 1_000_000
     try:
         with closing(read_only(codex_state / "state_5.sqlite")) as db:
-            rows = db.execute(VISIBLE_THREADS).fetchall()
+            rows = sidebar_rows(db)
         with closing(read_only(codex_state / "thread_history_1.sqlite")) as history:
             recent_events(history, {}, {"activated_at_ms": now_ms}, now_ms)
     except (OSError, sqlite3.Error):
@@ -70,7 +79,11 @@ def inspect_state(state):
         if config is not None:
             raise SetupError("An existing Codex alert configuration has no queue. Restore its matching queue before retrying.") from None
         return config, False
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+    if not stat.S_ISREG(info.st_mode):
+        raise SetupError("The existing Codex Telegram queue must be a private regular file.")
+    if os.name == "nt":
+        fcntl.verify_private(path)
+    elif info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise SetupError("The existing Codex Telegram queue must be a private regular file.")
 
     with closing(read_only(path)) as db:
@@ -92,11 +105,16 @@ def inspect_state(state):
 
 def initialize(state, codex_state):
     private_config_path(state, create=True)
-    fd = os.open(state / "bootstrap.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    path = state / "bootstrap.lock"
+    if os.name == "nt":
+        fd = fcntl.open_lock(path)
+    else:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(fd, "rb") as lock:
-        info = os.fstat(lock.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise SetupError("The Codex Telegram setup lock must be a private regular file.")
+        if os.name != "nt":
+            info = os.fstat(lock.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise SetupError("The Codex Telegram setup lock must be a private regular file.")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         existing, has_queue = inspect_state(state)
         if existing is not None:
@@ -109,7 +127,7 @@ def initialize(state, codex_state):
                 queue = Queue(staging)
                 with closing(queue.db):
                     activate(queue)
-                os.link(staging / "queue.sqlite3", state / "queue.sqlite3")
+                publish_file(staging / "queue.sqlite3", state / "queue.sqlite3")
         config["activated_at_ms"] = time.time_ns() // 1_000_000
         save_config(state, config)
 
@@ -127,11 +145,12 @@ def main(argv=None):
         config, _ = inspect_state(STATE)
         setup_config(CODEX_STATE, config)
         if not args.check and config is None:
-            old_umask = os.umask(0o077)
+            old_umask = os.umask(0o077) if os.name != "nt" else None
             try:
                 initialize(STATE, CODEX_STATE)
             finally:
-                os.umask(old_umask)
+                if old_umask is not None:
+                    os.umask(old_umask)
     except (NativeError, RuntimeError, SetupError) as error:
         print(f"codex setup: {error}", file=sys.stderr)
         return 1
