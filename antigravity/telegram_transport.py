@@ -2,11 +2,26 @@
 
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+
+try:
+    from telegram_files import receive_file
+except ModuleNotFoundError as error:
+    checkout = Path(__file__).resolve().parent.parent
+    if (error.name != "telegram_files" or not (checkout / "install.py").is_file()
+            or not (checkout / "telegram_files.py").is_file()):
+        raise
+    sys.path.insert(0, str(checkout))
+    try:
+        from telegram_files import receive_file
+    finally:
+        sys.path.pop(0)
 
 if os.name == "nt":
     import winbridge
@@ -37,6 +52,7 @@ class Telegram:
     """Client for the Telegram Bot API over direct HTTPS."""
 
     def __init__(self, token, extra_secrets=()):
+        self._token = token
         self._base = f"https://api.telegram.org/bot{token}/"
         self._secrets = self._normalize_secrets((token, *extra_secrets))
 
@@ -69,6 +85,9 @@ class Telegram:
         except (OSError, ValueError, KeyError, TypeError):
             pass
         raise TelegramError(method) from None
+
+    def receive_file(self, message, directory):
+        return receive_file(self._token, message, directory)
 
     def redact(self, text, extra_secrets=()):
         """Replace any occurrence of the bot token or extra secrets in text with a safe marker."""

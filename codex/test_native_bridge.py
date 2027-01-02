@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+import io
 import json
 import sqlite3
 import tempfile
@@ -5,15 +7,17 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from native_bridge import Bridge
+from native_bridge import Bridge, main
 from native_dispatch import ACTIVATION_KEY
 from native_queue import Queue
-from telegram_transport import TelegramError
-from test_support import OWNER_ID, pair_test_bot
+from telegram_transport import Telegram, TelegramError
+from telegram_files import FileError
+from test_support import BOT_USERNAME, OWNER_ID, pair_test_bot
 
 BOT_ID = 123
 OWNER = {"id": OWNER_ID, "is_bot": False}
 PRIVATE = {"id": OWNER_ID, "type": "private"}
+DOCUMENT = {"file_id": "sample_document", "file_name": "sample.txt"}
 
 
 class StubTelegram:
@@ -52,6 +56,148 @@ class NativeBridgeTests(unittest.TestCase):
         row = self.queue.db.execute("SELECT * FROM registry WHERE active=1 AND thread_id=?",
                                     (f"thread-{i}",)).fetchone()
         self.message(update_id, "/chat " + row["route"])
+
+    def download(self, message, directory):
+        self.assertFalse(self.queue.db.in_transaction)
+        self.assertEqual(directory, self.state / "downloads")
+        path = directory / "telegram-fixture" / "attachment.txt"
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_bytes(b"telegram fixture")
+        return path
+
+    def test_attachment_routing_keeps_original_selection_and_deduplicates(self):
+        self.queue.registry([thread | {"host_id": "local"} for thread in self.threads])
+        self.choose(1, 0)
+        other = self.queue.db.execute("SELECT route FROM registry WHERE thread_id='thread-1'").fetchone()[0]
+
+        def download_and_change_selection(message, directory):
+            with self.queue.db:
+                self.queue.set_setting("selected", other)
+            return self.download(message, directory)
+
+        with patch.object(self.telegram, "receive_file", side_effect=download_and_change_selection, create=True) as download:
+            self.message(2, None, document=DOCUMENT, caption="/chats")
+            self.message(2, None, document=DOCUMENT)
+            self.message(3, None, document=DOCUMENT, message_id=2)
+        self.assertEqual(download.call_count, 1)
+        request = self.queue.next_pending()
+        self.assertEqual(request["thread_id"], "thread-0")
+        self.assertIn("`--thread-id thread-0`", request["text"].splitlines()[0])
+        self.assertIn("attachment.txt", request["text"])
+        self.assertIn("User caption:\n/chats", request["text"])
+        self.assertEqual(int(self.queue.setting("offset")), 4)
+
+    def test_attachment_omits_flag_for_a_thread_id_with_shell_metacharacters(self):
+        unsafe_id = "thread;echo injected"
+        self.queue.registry([self.threads[0] | {"host_id": "local", "thread_id": unsafe_id}])
+        route = self.queue.db.execute("SELECT route FROM registry WHERE active=1").fetchone()[0]
+        self.message(1, "/chat " + route)
+        with patch.object(self.telegram, "receive_file", side_effect=self.download, create=True):
+            self.message(2, None, document=DOCUMENT)
+        request = self.queue.next_pending()
+        self.assertEqual(request["thread_id"], unsafe_id)
+        self.assertNotIn("--thread-id", request["text"])
+
+    def test_bot_reply_waits_for_receipt_without_advancing_offset_on_lock_failure(self):
+        self.choose(1, 1)
+        reply = {"from": {"id": BOT_ID}, "message_id": 555}
+        with patch("native_bridge.upload_lock", side_effect=FileError("Lock unavailable")) as barrier:
+            self.message(2, "/help", reply_to_message=reply)
+            barrier.assert_not_called()
+            with self.assertRaisesRegex(TelegramError, "Lock unavailable"):
+                self.message(3, "reply", reply_to_message=reply)
+        self.assertEqual(int(self.queue.setting("offset")), 3)
+
+        @contextmanager
+        def wait_for_pending_upload(directory):
+            self.assertEqual(directory, self.state)
+            self.assertFalse(self.queue.db.in_transaction)
+            with self.queue.db:
+                self.queue.db.execute("""
+                    INSERT INTO outbox(chat_id,thread_id,host_id,state,telegram_message_id)
+                    VALUES(?,'thread-0','host','sent',555)
+                """, (OWNER_ID,))
+            yield
+
+        with patch("native_bridge.upload_lock", side_effect=wait_for_pending_upload):
+            self.message(3, "reply", reply_to_message=reply)
+        self.assertEqual(self.queue.next_pending()["thread_id"], "thread-0")
+
+    def test_attachments_enforce_owner_reply_freshness_and_cleanup(self):
+        self.queue.registry([self.threads[0] | {"host_id": "local"}, self.threads[1]])
+        self.choose(1, 0)
+        with self.queue.db:
+            self.queue.set_setting(ACTIVATION_KEY, json.dumps({"after_id": 0, "at": 100}))
+        self.bridge.routes = {"thread-0": "Project 0"}
+        with patch.object(self.telegram, "receive_file", create=True) as download:
+            self.message(2, None, document=DOCUMENT, date=101, **{"from": {"id": 2, "is_bot": False}})
+            self.message(3, None, document=DOCUMENT, date=101, forward_origin={})
+            self.message(4, None, document=DOCUMENT, date=99)
+            self.message(5, None, document=DOCUMENT, date=101, external_reply={})
+            self.message(6, None, document=DOCUMENT, date=101,
+                         reply_to_message={"from": {"id": BOT_ID}, "message_id": 404})
+            download.assert_not_called()
+            download.side_effect = FileError("Telegram rejected this file.")
+            self.message(7, None, document=DOCUMENT, date=101)
+        failure = self.queue.db.execute("SELECT text FROM outbox ORDER BY id DESC LIMIT 1").fetchone()[0]
+        self.assertIn("Telegram rejected this file.", failure)
+
+        def download_and_deactivate(message, directory):
+            self.queue.registry([self.threads[1]])
+            return self.download(message, directory)
+
+        with patch.object(self.telegram, "receive_file", side_effect=download_and_deactivate, create=True):
+            self.message(8, None, photo=[{"file_id": "sample_photo"}], date=101)
+        self.assertFalse(list((self.state / "downloads").iterdir()))
+        self.assertIsNone(self.queue.next_pending())
+        self.assertEqual(int(self.queue.setting("offset")), 9)
+
+    def test_send_file_cli_routes_replies_to_pinned_local_thread(self):
+        self.queue.registry([thread | {"host_id": "local"} for thread in self.threads])
+        self.choose(1, 0)
+        source = self.state / "report.txt"
+        source.write_bytes(b"report")
+        token = "123:fixture"
+
+        def send(token_value, owner_id, path, caption):
+            self.assertEqual((token_value, owner_id, path, caption), (token, OWNER_ID, source, "[redacted]"))
+            self.choose(2, 1)
+            return 555
+
+        with (
+            patch("native_bridge.STATE", self.state),
+            patch("native_bridge.BOT_USERNAME", BOT_USERNAME),
+            patch("native_bridge.read_token", return_value=token),
+            patch("native_bridge.os.umask"),
+            patch("native_alerts.current_routes", return_value={"thread-0": "Project 0", "thread-1": "Project 1"}),
+            patch.object(Telegram, "request", return_value={"username": BOT_USERNAME, "id": BOT_ID}) as request,
+            patch("native_bridge.send_file", side_effect=send) as upload,
+            patch("sys.stdout", new_callable=io.StringIO) as stdout,
+        ):
+            with patch("sys.argv", ["native_bridge.py", "--send-file", str(source), "--caption", token]):
+                main()
+            self.assertIn("555", stdout.getvalue())
+            with patch("sys.argv", ["native_bridge.py", "--send-file", str(source), "--thread-id", "thread-9"]):
+                with self.assertRaisesRegex(SystemExit, "eligible --thread-id"):
+                    main()
+            upload.assert_called_once()
+            request.assert_called_once_with("getMe")
+            upload.side_effect = None
+            upload.return_value = 556
+            with patch("sys.argv", ["native_bridge.py", "--send-file", str(source), "--thread-id", "thread-0"]):
+                main()
+            upload.side_effect = FileError("Upload did not complete.")
+            with patch("sys.argv", ["native_bridge.py", "--send-file", str(source), "--thread-id", "thread-0"]):
+                with self.assertRaisesRegex(SystemExit, "Upload did not complete."):
+                    main()
+        self.assertEqual(self.queue.db.execute(
+            "SELECT count(*) FROM outbox WHERE state='sent' AND telegram_message_id=555").fetchone()[0], 1)
+        self.assertEqual(self.queue.db.execute(
+            "SELECT thread_id FROM outbox WHERE state='sent' AND telegram_message_id=556").fetchone()[0], "thread-0")
+        with patch.object(self.telegram, "receive_file", side_effect=self.download, create=True):
+            self.message(3, None, voice={"file_id": "sample_voice"},
+                         reply_to_message={"from": {"id": BOT_ID}, "message_id": 555})
+        self.assertEqual(self.queue.next_pending()["thread_id"], "thread-0")
 
     def test_owner_only_plain_messages_and_callbacks(self):
         self.choose(1, 0)

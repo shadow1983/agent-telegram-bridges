@@ -109,6 +109,7 @@ class InstallerTests(unittest.TestCase):
         self.home.mkdir()
         self.root = Path(temp) / "Local Checkout"
         self.root.mkdir()
+        (self.root / "telegram_files.py").write_bytes(b"# Shared transfer fixture\n")
         for agent, filenames in install.SOURCES.items():
             (self.root / agent).mkdir()
             for filename in filenames:
@@ -165,6 +166,8 @@ class InstallerTests(unittest.TestCase):
         for agent in ("codex", "antigravity"):
             original = self.root / agent / "telegram_transport.py"
             installed = self.installer.runtime(agent) / original.name
+            transfer = self.installer.runtime(agent) / "telegram_files.py"
+            self.assertEqual(transfer.read_bytes(), (self.root / transfer.name).read_bytes())
             self.assertIn("OWNER_ID = 0\n", original.read_text())
             self.assertIn(f"OWNER_ID = {OWNER}\n", installed.read_text())
             self.assertIn(f'BOT_USERNAME = "Example{agent.title()}Bot"\n', installed.read_text())
@@ -295,6 +298,16 @@ class InstallerTests(unittest.TestCase):
         with mock.patch.dict(install.os.environ, {"CCASK_CONFIG": str(self.home / "another.json")}):
             with self.assertRaisesRegex(install.SetupError, "Unset CCASK_CONFIG"):
                 self.mutate("pair", ["claude"])
+        self.assertFalse(self.telegram.calls)
+
+    def test_rejects_unmanaged_claude_transfer_module_before_pairing(self):
+        hooks = self.installer.runtime("claude")
+        hooks.mkdir(parents=True)
+        module = hooks / "telegram_files.py"
+        module.write_bytes(b"# Existing independent hooks module\n")
+        with self.assertRaisesRegex(install.SetupError, "Existing ccask hooks"):
+            self.mutate("pair", ["claude"])
+        self.assertEqual(module.read_bytes(), b"# Existing independent hooks module\n")
         self.assertFalse(self.telegram.calls)
 
     def test_rejects_preexisting_keychain_service_without_reading_password(self):

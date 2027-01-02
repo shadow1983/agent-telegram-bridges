@@ -239,7 +239,7 @@ from pathlib import Path
 import sys
 runtime, agent, bot_id, owner, *modules = sys.argv[1:]
 sys.path.insert(0, runtime)
-for name in [*modules, "winbridge"]:
+for name in [*modules, "telegram_files", "winbridge"]:
     module = importlib.import_module(name)
     assert Path(module.__file__).parent == Path(runtime), "Module did not load from the installed runtime"
 if agent == "claude":

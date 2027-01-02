@@ -46,6 +46,7 @@ import urllib.request
 
 import ccask_common as common
 from telegram_content import DEFAULT_TITLE, _body, decision_text, format_notification, public_item, safe_title
+from telegram_files import has_attachment
 
 fcntl = common.fcntl
 CONFIG = common.config_path()
@@ -212,7 +213,8 @@ def from_owner(upd, chat_id):
         sender = callback.get("from")
     chat = message.get("chat") if isinstance(message, dict) else None
     return (isinstance(chat, dict) and isinstance(sender, dict)
-            and str(chat.get("id")) == str(chat_id) == str(sender.get("id")))
+            and str(chat.get("id")) == str(chat_id) == str(sender.get("id"))
+            and chat.get("type", "private") == "private" and not sender.get("is_bot"))
 
 
 def clip(text, limit=TG_LIMIT):
@@ -360,8 +362,6 @@ def keyboard_for(question, nonce, chosen):
 # Keep these in sync with ccask_listen.py. Both scripts can run independently.
 COMMAND_RE = re.compile(r"\s*/(?:(sessions|session|chats|chat|status|help|start|s)(?:@\S+)?"
                         r"|(notify)(?:@\S+)?(?:\s+(.*?))?)\s*$", re.I | re.S)
-FORWARD_KEYS = ("forward_origin", "forward_from", "forward_from_chat",
-                "forward_sender_name", "forward_date", "via_bot")
 
 
 def close_question(bot, msg_id, project, question, icon, status, answer=""):
@@ -378,7 +378,7 @@ def close_question(bot, msg_id, project, question, icon, status, answer=""):
     bot.edit(msg_id, clip(text))
 
 
-def ask(bot, question, deadline, project, should_abort=never, claim=()):
+def ask(bot, question, deadline, project, event, should_abort=never, claim=()):
     """Ask one question and return the answer, or None if the wait ended first."""
     nonce = os.urandom(4).hex()
     chosen = set()
@@ -389,6 +389,7 @@ def ask(bot, question, deadline, project, should_abort=never, claim=()):
     except MessageRejected:
         release_event(claim)
         raise
+    remember(msg_id, event, pathlib.PurePath(str(event.get("cwd") or "")).name)
 
     def finish(text):
         close_question(bot, msg_id, project, question, "✅", "Answer accepted", text)
@@ -401,11 +402,12 @@ def ask(bot, question, deadline, project, should_abort=never, claim=()):
                 raw_text = message.get("text")
                 text = raw_text.strip() if isinstance(raw_text, str) else ""
                 reply = message.get("reply_to_message")
-                forwarded = any(k in message for k in FORWARD_KEYS)
-                if (text and not forwarded and not COMMAND_RE.match(text)
+                forwarded = any(k in message for k in common.FORWARD_KEYS)
+                attachment = has_attachment(message) or "caption" in message
+                if (text and not attachment and not forwarded and not COMMAND_RE.match(text)
                         and isinstance(reply, dict) and reply.get("message_id") == msg_id):
                     return finish(text)
-                if (text or forwarded) and listeners_running():
+                if (text or forwarded or attachment) and listeners_running():
                     spool(upd)
                 continue
 
@@ -444,7 +446,7 @@ def ask(bot, question, deadline, project, should_abort=never, claim=()):
     return None
 
 
-def answer_questions(bot, questions, project, wait, should_abort, claim):
+def answer_questions(bot, questions, project, event, wait, should_abort, claim):
     """Ask PreToolUse questions in Telegram and return answers to Claude Code."""
     try:
         lock_fd = common.open_lock(LOCK)
@@ -466,7 +468,7 @@ def answer_questions(bot, questions, project, wait, should_abort, claim):
 
         answers = {}
         for question in questions:
-            answer = ask(bot, question, deadline, project, should_abort, claim)
+            answer = ask(bot, question, deadline, project, event, should_abort, claim)
             claim = ()                  # The first question was already shown.
             if answer is None:
                 bail()                  # The terminal handles the entire question set.
@@ -819,7 +821,7 @@ def main():
     if kind == "PreToolUse":
         auto = mode == AUTO           # Only automatic mode tracks inactivity.
         bot = Bot(token, chat_id, AUTO_POLL_CHUNK if auto else POLL_CHUNK)
-        answer_questions(bot, questions, header, cfg.get("wait_timeout_sec", 3600),
+        answer_questions(bot, questions, header, event, cfg.get("wait_timeout_sec", 3600),
                          came_back if auto else never, claim)
         return
 

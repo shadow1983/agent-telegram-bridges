@@ -28,10 +28,11 @@ from telegram_content import DEFAULT_TITLE, safe_title
 
 INSTALL_HOME = None  # Bound by setup_claude.py in its installed copy.
 WINDOWS = os.name == "nt"
+source = pathlib.Path(__file__).resolve().parent
+if INSTALL_HOME is None and source.name == "ccask" and (source.parent / "install.py").is_file():
+    sys.path.append(str(source.parent))
+
 if WINDOWS:
-    source = pathlib.Path(__file__).resolve().parent
-    if INSTALL_HOME is None and source.name == "ccask" and (source.parent / "install.py").is_file():
-        sys.path.append(str(source.parent))
     import winbridge as fcntl
 else:
     import fcntl
@@ -47,6 +48,8 @@ SESSION_LIVE = 60        # Maximum heartbeat age for a live session.
 SESSION_TTL = 24 * 3600  # Retention for stale session registrations.
 SESSION_KEY = re.compile(r"s-[0-9a-fA-F]{8}")
 TITLE_LIMIT = 80         # Session title limit in bot messages.
+FORWARD_KEYS = ("forward_origin", "forward_from", "forward_from_chat", "forward_sender_name",
+                "forward_date", "is_automatic_forward", "via_bot")
 
 
 class ConfigError(Exception):
@@ -95,6 +98,10 @@ def notify_path():
 
 def outbox_dir():
     return state_dir() / "outbox"
+
+
+def downloads_dir():
+    return state_dir() / "downloads"
 
 
 def reserved_windows_name(name):

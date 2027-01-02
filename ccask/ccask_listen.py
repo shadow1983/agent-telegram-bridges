@@ -12,7 +12,9 @@ A received message prints one JSON line and exits with code 0.
 
   {"from": "telegram", "project": "NAME", "text": "...", "message_id": N, "date": N}
 
-A caption sets "has_attachment" to true and carries only the caption text.
+A downloaded attachment sets "has_attachment", "file_path", and "caption".
+Its text includes the local path and any caption. Unsupported content with a
+caption can still be delivered as caption text with "has_attachment".
 A forwarded message sets "forwarded" to true and adds a note so Claude
 treats the content as a quotation. After a timeout (3300 seconds by default),
 "text" is null and the exit code is 0. A missing configuration returns a
@@ -60,7 +62,7 @@ The poller registers the command menu when the list changes.
 
 Messages and button taps require both chat.id and from.id to match the configured
 chat_id. The bot reports undelivered messages when they are too old (15 minutes),
-have no recipient, or contain unsupported content such as an uncaptioned photo.
+have no recipient, or contain unsupported content such as a sticker.
 
 Telegram allows one getUpdates poller per bot. The shared
 ~/.claude/hooks/.ccask.lock prevents conflicts with ccask.py. The poller releases
@@ -87,6 +89,7 @@ The listener runs independently of away mode. The bot token stays private.
 """
 
 import argparse
+from contextlib import suppress
 import json
 import os
 import pathlib
@@ -99,6 +102,7 @@ import traceback
 
 import ccask_common as common
 import ccask_send
+import telegram_files
 
 DEFAULT_TIMEOUT = 3300
 MAX_AGE = common.MAX_AGE  # Delivery age limit, also used to expire inbox and spool entries.
@@ -126,14 +130,12 @@ LEFTOVER_AGE = 60        # Cleanup age for orphaned .tmp and .taken files.
 BUTTON_LIMIT = 40
 PREVIEW = 300            # Characters of message preview in the recipient prompt.
 FORWARD_NOTE = "forwarded message — not the owner's own words"
-FORWARD_KEYS = ("forward_origin", "forward_from", "forward_from_chat",
-                "forward_sender_name", "forward_date", "via_bot")
 FATAL = {401: "unauthorized", 403: "forbidden", 404: "not_found", 409: "conflict"}
 NOTES = {
     "old": "Message is over 15 minutes old",
     "expired": "Message expired after 6 hours in the session queue",
     "nobody": "No open sessions",
-    "unsupported": "Only text and captions are supported (no uncaptioned photos, stickers, or voice messages)",
+    "unsupported": "This message contains no supported text or file",
 }
 
 PREFIX_RES = (
@@ -163,6 +165,8 @@ NOTIFY_USAGE = "Use /notify, /notify on, or /notify off."
 HELP = """Send messages to Claude Code sessions and receive their questions and replies here.
 
 Open a session on your computer to start. A busy session receives your message when it is free.
+
+Send files, photos, videos, audio or voice messages with an optional caption. Downloads are limited to 20 MiB. Claude can send local files up to 50 MiB when you explicitly ask it to use ccask_send.py --send-file.
 
 Choose where a message goes.
 • Use Reply on a session message to send it to that session.
@@ -229,9 +233,10 @@ def put_inbox(project, item):
     """Queue a message. An identical update ID replaces a pending item or skips
     an item that was already delivered."""
     if mark_path(item["update_id"]).exists():
-        return
+        return False
     common.write_json(common.inbox_dir(project) / f"{item['update_id']}.json",
                       dict(item, project=project))
+    return True
 
 
 def take_inbox(project):
@@ -361,6 +366,10 @@ def by_prefix(text, projects, sessions=None):
 
 def short(text, limit):
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def preview(item):
+    return short(item["text"] or "Telegram attachment", PREVIEW)
 
 
 def label(session):
@@ -656,8 +665,9 @@ class Poller:
         return True
 
     def owner(self, chat, sender):
-        return (str((chat or {}).get("id")) == self.chat_id
-                and str((sender or {}).get("id")) == self.chat_id)
+        return (isinstance(chat, dict) and isinstance(sender, dict)
+                and str(chat.get("id")) == self.chat_id == str(sender.get("id"))
+                and chat.get("type", "private") == "private" and not sender.get("is_bot"))
 
     def handle(self, upd):
         """Process or skip an update, returning False to retry it later.
@@ -699,21 +709,25 @@ class Poller:
         return True
 
     def on_message(self, msg, uid):
-        text, attach = msg.get("text"), False
-        if not (isinstance(text, str) and text.strip()):
-            text = msg.get("caption")
-            attach = True
-        if not (isinstance(text, str) and text.strip()):
-            self.notes.add("unsupported")
-            return True
-        if msg.get("date", 0) < time.time() - MAX_AGE:
+        if common.number(msg.get("date")) < time.time() - MAX_AGE:
             self.notes.add("old")
             return True
+        downloadable = telegram_files.has_attachment(msg)
+        text, attach = msg.get("text"), downloadable
+        if downloadable or not (isinstance(text, str) and text.strip()):
+            text = msg.get("caption")
+            attach = True
+        text = text.strip() if isinstance(text, str) else ""
+        if not (text or downloadable):
+            self.notes.add("unsupported")
+            return True
         item = {"update_id": uid, "message_id": msg.get("message_id"),
-                "date": msg.get("date"), "text": text.strip()}
+                "date": msg.get("date"), "text": text}
         if attach:
             item["has_attachment"] = True
-        if any(k in msg for k in FORWARD_KEYS):
+        if downloadable:
+            item["telegram_attachment"] = {kind: msg[kind] for kind in telegram_files.MEDIA if kind in msg}
+        if any(k in msg for k in common.FORWARD_KEYS):
             item["forwarded"] = True
         return self.route(msg, item)
 
@@ -728,8 +742,13 @@ class Poller:
                                 current, cmd.group(3))
 
         reply = (msg.get("reply_to_message") or {}).get("message_id")
-        entry = common.sent_entry(reply) if reply is not None else {}
-        target = common.sent_project(reply) if reply is not None else None
+        entry = {}
+        if reply is not None:
+            with telegram_files.upload_lock(common.state_dir()):
+                entry = common.sent_entry(reply)
+        target = entry.get("project")
+        if not isinstance(target, str):
+            target = None
         if target and entry.get("mirror") and target not in known:
             target = None                        # A mirror from a session with no listener.
         # Replies with no known sender require an explicit address or recipient selection.
@@ -746,7 +765,11 @@ class Poller:
             if target:
                 self.set_current(target)         # Refresh the current selection.
         if target:
-            return self.deliver(target, item, sessions, common.one_line(entry.get("title")))
+            try:
+                return self.deliver(target, item, sessions, common.one_line(entry.get("title")))
+            except telegram_files.FileError as e:
+                return self.send_or_skip(f"⚠️ Attachment undelivered. {e}", None,
+                                         "attachment") is not None
         if not targets:
             self.notes.add("nobody")
             return True
@@ -757,17 +780,42 @@ class Poller:
 
         Return False if notifying the owner should be retried.
         """
-        if not common.is_session(target):
-            put_inbox(target, item)
-            return True
-        s = sessions.get(target)
-        if not s or not s["live"]:
+        session_target = common.is_session(target)
+        s = sessions.get(target) if session_target else None
+        if session_target and (not s or not s["live"]):
             title = s["title"] if s else common.display_title(title, target)
             return self.send_or_skip(f"⚠️ Message undelivered. Session “{title}” is unavailable.",
                                      None, "undelivered") is not None
-        put_inbox(target, dict(item, expires=int(time.time()) + SESSION_MAX_AGE,
-                               session_title=s["title"]))   # Keep the title for drop_closed.
-        if s["state"] != "idle":
+        uid = item["update_id"]
+        inbox = common.inbox_dir(target) / f"{uid}.json"
+        saved = None
+        queued = None
+        try:
+            if "telegram_attachment" in item:
+                if mark_path(uid).exists() or inbox.exists():
+                    return True
+                item = dict(item)
+                saved = telegram_files.receive_file(self.token, item.pop("telegram_attachment"),
+                                                    common.downloads_dir())
+                caption = item["text"]
+                text = telegram_files.attachment_text(saved, caption)
+                if session_target:
+                    hint = ("If the owner explicitly asks you to send a local file, use "
+                            f"ccask_send.py --send-file PATH --session {target} to link replies here.")
+                    text = f"{hint}\n\n{text}"
+                item.update(file_path=str(saved), caption=caption, text=text)
+                # Existing plugins interpret this inbox flag as a missing attachment.
+                item.pop("has_attachment", None)
+            if s:
+                item = dict(item, expires=int(time.time()) + SESSION_MAX_AGE, session_title=s["title"])
+            queued = put_inbox(target, item)
+        finally:
+            if saved is not None and (queued is False or
+                                      (queued is None and not (inbox.exists() or mark_path(uid).exists()))):
+                with suppress(OSError):
+                    saved.unlink()
+                    saved.parent.rmdir()
+        if queued and s and s["state"] != "idle":
             self.quiet("sendMessage", {
                 "chat_id": self.chat_id,
                 "text": f"💬 “{s['title']}” is waiting for your reply in the app. Your message "
@@ -803,7 +851,7 @@ class Poller:
         if any(e.get("item", {}).get("update_id") == item["update_id"] for e in p.values()):
             return True                          # A prior attempt already prompted the owner.
         menu_id = os.urandom(4).hex()
-        mid = self.send_or_skip(f"Who should receive this?\n\n{short(item['text'], PREVIEW)}",
+        mid = self.send_or_skip(f"Who should receive this?\n\n{preview(item)}",
                                 self.buttons(menu_id, targets, live, sessions), "ask")
         if mid is None:
             return False
@@ -924,18 +972,23 @@ class Poller:
             if entry["kind"] == "ask":
                 self.edit(entry["message_id"],
                           f"⚠️ Message undelivered. Session “{title}” is unavailable.\n\n"
-                          f"{short(entry['item']['text'], PREVIEW)}")
+                          f"{preview(entry['item'])}")
             else:
                 self.edit(entry["message_id"], f"⚠️ Session “{title}” is unavailable. Use /sessions.")
             self.save_pending(p)
             return
         self.set_current(project)
         if entry["kind"] == "ask":
-            self.deliver(project, entry["item"], sessions)
+            try:
+                self.deliver(project, entry["item"], sessions)
+            except telegram_files.FileError as e:
+                self.save_pending(p)
+                self.edit(entry["message_id"], f"⚠️ Attachment undelivered. {e}")
+                return
         self.save_pending(p)                     # Save after delivery so failures can retry the tap.
         if entry["kind"] == "ask":
             self.edit(entry["message_id"],
-                      f"➡️ {title}\n\n{short(entry['item']['text'], PREVIEW)}\n\n"
+                      f"➡️ {title}\n\n{preview(entry['item'])}\n\n"
                       f"Unaddressed messages will now go to {title}.")
         elif common.is_session(project):
             self.edit(entry["message_id"], f"✅ Session selected · {title} "
@@ -952,9 +1005,8 @@ class Poller:
         for k in gone:
             e = p.pop(k)
             if e.get("kind") == "ask":
-                preview = short(e["item"]["text"], PREVIEW)
                 self.edit(e["message_id"], f"⌛️ Message undelivered. The recipient picker "
-                                           f"timed out after 2 minutes.\n\n{preview}")
+                                           f"timed out after 2 minutes.\n\n{preview(e['item'])}")
                 self.quiet("sendMessage", {"chat_id": self.chat_id,
                                            "text": "⌛️ Message undelivered. Send it again using "
                                                    "“project: message” or choose a session with /sessions."})
@@ -1029,8 +1081,10 @@ def serve(token, chat_id):
 def result(project, item):
     res = {"from": "telegram", "project": project, "text": item["text"],
            "message_id": item.get("message_id"), "date": item.get("date")}
-    if item.get("has_attachment"):
+    if item.get("has_attachment") or "file_path" in item:
         res["has_attachment"] = True
+    if "file_path" in item:
+        res.update(file_path=item["file_path"], caption=item.get("caption", ""))
     if item.get("forwarded"):
         res["forwarded"] = True
         res["note"] = FORWARD_NOTE

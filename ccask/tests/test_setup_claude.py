@@ -146,6 +146,25 @@ class SetupClaude(unittest.TestCase):
         self.assertIn(f"INSTALL_HOME = {str(self.home)!r}", (self.hooks / "ccask_common.py").read_text())
         for name in ("ccask.py", "ccask_away.py", "ccask_listen.py", "ccask_send.py", "telegram_content.py"):
             self.assertEqual((self.hooks / name).read_bytes(), (SOURCE / name).read_bytes())
+        self.assertEqual((self.hooks / "telegram_files.py").read_bytes(),
+                         (SOURCE.parent / "telegram_files.py").read_bytes())
+
+    def test_preserves_unmanaged_transfer_module(self):
+        self.hooks.mkdir(parents=True)
+        module = self.hooks / "telegram_files.py"
+        module.write_bytes(b"# A module from another integration\n")
+        error = self.run_setup("--check", ok=False)
+        self.assertIn("unmanaged telegram_files.py", error)
+        self.assertIn("unmanaged telegram_files.py", self.run_setup(ok=False))
+        self.assertEqual(module.read_bytes(), b"# A module from another integration\n")
+        self.assertEqual(self.state(), self.initial_state)
+
+    def test_updates_managed_transfer_module_with_windows_line_endings(self):
+        self.hooks.mkdir(parents=True)
+        module = self.hooks / "telegram_files.py"
+        module.write_bytes(b"# Managed by agent-telegram-bridges.\r\n# Previous version\r\n")
+        self.run_setup()
+        self.assertEqual(module.read_bytes(), (SOURCE.parent / "telegram_files.py").read_bytes())
 
     def test_upgrade_merges_old_hooks_preserves_other_settings_and_is_idempotent(self):
         third_party = {"type": "command", "command": "python3 /sample/plugin/ccask.py"}

@@ -26,6 +26,9 @@ jobs:
       - name: Installer and Windows integration tests
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: python -X utf8 -B -m unittest discover -s tests -p 'test_windows*.py' -v
+      - name: Telegram file transfer tests
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: python -X utf8 -B -m unittest discover -s tests -p 'test_telegram_files.py' -v
       - name: Codex Windows tests
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: python -X utf8 -B -m unittest discover -s codex -p 'test_windows*.py' -v

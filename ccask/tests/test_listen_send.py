@@ -446,10 +446,10 @@ class Commands(ListenBase):
         self.assertEqual([b["text"] for b in self.last_buttons()], ["✅ alpha", "beta"])
         self.assertEqual(self.inbox("alpha") + self.inbox("beta"), [])
 
-    def test_captioned_photo_with_command_is_not_a_command(self):
+    def test_legacy_caption_with_command_is_not_a_command(self):
         self.two()
         self.p.set_current("alpha")
-        sent = self.say(None, caption="/help", photo=[{"file_id": "x"}])
+        sent = self.say(None, caption="/help")
         self.assertEqual(sent, [])
         self.assertEqual([(m["text"], m.get("has_attachment")) for m in self.inbox("alpha")],
                          [("/help", True)])
@@ -732,7 +732,6 @@ class CcaskMenuCommands(ListenBase):
         ccask_re = ns["COMMAND_RE"]
         self.assertEqual((ccask_re.pattern, ccask_re.flags),
                          (listen.COMMAND_RE.pattern, listen.COMMAND_RE.flags))
-        self.assertEqual(ns["FORWARD_KEYS"], listen.FORWARD_KEYS)
 
     def test_forwarded_command_is_spooled_even_when_replying_to_question(self):
         self.fake_listener("alpha")

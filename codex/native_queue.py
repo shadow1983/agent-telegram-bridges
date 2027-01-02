@@ -56,6 +56,7 @@ def telegram_origin(db, thread_id, host_id, turn_id, *, ambiguous_after=None):
 
 class Queue:
     def __init__(self, state=STATE):
+        self.state = state
         path = state / "queue.sqlite3"
         if os.name == "nt":
             winbridge.private_dir(state)

@@ -307,10 +307,12 @@ class Installer:
         return self.home / ".local/share" / f"{agent}-telegram-bridge"
 
     def source_names(self, agent):
-        return (*SOURCES[agent], "winbridge.py") if WINDOWS else SOURCES[agent]
+        names = ("telegram_files.py", *SOURCES[agent])
+        return (*names, "winbridge.py") if WINDOWS else names
 
     def source_path(self, agent, filename):
-        return self.root / filename if filename == "winbridge.py" else self.root / agent / filename
+        base = self.root if filename in ("telegram_files.py", "winbridge.py") else self.root / agent
+        return base / filename
 
     def plist(self, label):
         return self.launch_dir / f"{label}.plist"
@@ -361,6 +363,7 @@ class Installer:
             self.safe_path(hooks / ".probe")
             if not managed and (any(hooks.glob("ccask*.py")) or
                                 path_exists(hooks / "telegram_content.py") or
+                                path_exists(hooks / "telegram_files.py") or
                                 path_exists(hooks / "ccask-marketplace") or
                                 (WINDOWS and path_exists(hooks / "winbridge.py"))):
                 raise SetupError("Existing ccask hooks or plugin files need to be managed separately.")

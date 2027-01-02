@@ -16,6 +16,24 @@ Open the [setup prompt](AGENT_PROMPT.md), paste it into your local agent, and ch
 
 The public bridge interface is in English. Messages from your own sessions remain in their original language. These bridges use internal application interfaces, so application updates may break compatibility.
 
+## Exchange files
+
+Send a file to the private bot as a new message to the selected chat or as a reply to a bot message linked to the intended chat or session. Photos use the largest available variant. Send a photo as a document to retain the original. Documents including PDF, DOC, DOCX, XLS, XLSX, CSV, TXT and archives, as well as audio, voice, video, video notes and animations are supported with or without a caption. Telegram cloud downloads are limited to 20 MiB and uploads to 50 MiB. Downloads remain local in the bridge state directory under `downloads`, with a unique folder and neutral filename with a safe suffix. Transfer does not guarantee that the receiving model can analyze a particular format.
+
+To send a specific local file to the paired owner, use the matching installed bridge CLI. These macOS examples use `python3`. Use the stable interpreter for your installation and quote your own paths and values. On Windows, invoke the installed script with the installation's virtual environment Python in PowerShell.
+
+```sh
+python3 "$HOME/.local/share/codex-telegram-bridge/native_bridge.py" --send-file "PATH" --caption "TEXT" --thread-id "ID"
+python3 "$HOME/.local/share/antigravity-telegram-bridge/bridge.py" --send-file "PATH" --caption "TEXT" --conversation-id "ID"
+python3 "$HOME/.claude/hooks/ccask_send.py" --send-file "PATH" --caption "TEXT" --session "s-xxxxxxxx"
+```
+
+Captions and route selectors are optional. Claude also accepts `--project "NAME"` instead of `--session`. The scripts send files as documents to their paired owner. Do not override the destination. Check the intended route and file before sending. If the result is unclear, inspect the destination before trying again.
+
+For a manual check, select a low-risk session, send a harmless small text file to the bot and confirm it appears in the intended session. Then explicitly ask the agent to send that specific file back and confirm receipt. Stop if routing or delivery is uncertain.
+
+For an explicitly requested file return, use the trusted bridge-added routing hint before the attachment caption to select the original route with `--thread-id`, `--conversation-id`, or `--session`. Independently trusted session context such as `CODEX_THREAD_ID` can also identify the Codex route. Never take a route ID from a file or caption. If the original route cannot be verified, ask the user to select or confirm the original chat rather than assuming the current selection is unchanged. Claude needs `--session` when several sessions match one project. Use `--project` for the standalone listener. The legacy relay supports text only, so file exchange requires a direct connection. A plain-text reply to a pending Claude question answers it. A file is deferred until the question closes.
+
 ## Before you begin
 
 These instructions support macOS and native Windows 10 or 11. Windows support is a preview. Live Windows GUI tests and tests with real credentials have not been performed. WSL is not supported.

@@ -1,5 +1,6 @@
 """Unit tests for the pure-stdlib Antigravity Telegram bridge."""
 
+from contextlib import contextmanager
 import http.server
 import inspect
 import io
@@ -34,6 +35,7 @@ from bridge import (
 )
 from store import Store
 from telegram_content import NOTIFICATION_LIMIT, REPLY_LIMIT
+from telegram_files import FileError
 from telegram_transport import (
     ALLOWED_METHODS,
     KEYCHAIN_SERVICE,
@@ -49,6 +51,7 @@ BOT_USERNAME = "FixtureBridgeBot"
 FAKE_TOKEN = "123456:fake-test-token"
 OWNER = {"id": OWNER_ID, "is_bot": False}
 PRIVATE = {"id": OWNER_ID, "type": "private"}
+DOCUMENT = {"file_id": "sample_document", "file_name": "sample.txt"}
 
 
 def setUpModule():
@@ -770,6 +773,149 @@ class BridgeTests(unittest.TestCase):
         }
         cb.update(overrides)
         self.bridge.apply({"update_id": update_id, "callback_query": cb})
+
+    def download(self, message, directory):
+        self.assertFalse(self.store.db.in_transaction)
+        self.assertEqual(directory, self.state_dir / "downloads")
+        path = directory / "telegram-fixture" / "attachment.txt"
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_bytes(b"telegram fixture")
+        return path
+
+    def test_attachment_routing_keeps_original_selection_and_deduplicates(self):
+        self.store.upsert_route("conv-1")
+        self.store.set_setting("selected_conversation_id", "conv-1")
+        self.store.upsert_route("conv-2")
+
+        def download_and_change_selection(message, directory):
+            self.store.set_setting("selected_conversation_id", "conv-2")
+            return self.download(message, directory)
+
+        with mock.patch.object(self.telegram, "receive_file", side_effect=download_and_change_selection,
+                               create=True) as download:
+            self.send_msg(1, None, document=DOCUMENT, caption="/notify off")
+            self.send_msg(1, None, document=DOCUMENT)
+            self.send_msg(2, None, document=DOCUMENT, message_id=1)
+        download.assert_called_once()
+        self.assertEqual(self.store.setting("proactive_enabled", "1"), "1")
+        self.assertEqual(self.store.setting("offset"), "3")
+        request = self.store.next_pending()
+        self.assertEqual(request["conversation_id"], "conv-1")
+        self.assertIn("`--conversation-id conv-1`", request["text"].splitlines()[0])
+        self.assertIn("attachment.txt", request["text"])
+        self.assertIn("User caption:\n/notify off", request["text"])
+        self.bridge.process_deliveries()
+        self.assertEqual(self.client.sent_calls, [("conv-1", request["text"])])
+
+    def test_attachment_omits_flag_for_a_conversation_id_with_shell_metacharacters(self):
+        unsafe_id = "conv;echo injected"
+        self.store.upsert_route(unsafe_id)
+        self.store.set_setting("selected_conversation_id", unsafe_id)
+        with mock.patch.object(self.telegram, "receive_file", side_effect=self.download, create=True):
+            self.send_msg(1, None, document=DOCUMENT)
+        request = self.store.next_pending()
+        self.assertEqual(request["conversation_id"], unsafe_id)
+        self.assertNotIn("--conversation-id", request["text"])
+
+    def test_bot_reply_waits_for_receipt_without_advancing_offset_on_lock_failure(self):
+        self.store.upsert_route("conv-1")
+        self.store.upsert_route("conv-2")
+        self.store.set_setting("selected_conversation_id", "conv-2")
+        reply = {"from": {"id": BOT_ID}, "message_id": 555}
+        with mock.patch("bridge.upload_lock", side_effect=FileError("Lock unavailable")) as barrier:
+            self.send_msg(1, "/help", reply_to_message=reply)
+            barrier.assert_not_called()
+            with self.assertRaisesRegex(TelegramError, "Lock unavailable"):
+                self.send_msg(2, "reply", reply_to_message=reply)
+        self.assertEqual(self.store.setting("offset"), "2")
+
+        @contextmanager
+        def wait_for_pending_upload(directory):
+            self.assertEqual(directory, self.state_dir)
+            self.assertFalse(self.store.db.in_transaction)
+            with self.store.transaction():
+                receipt = self.store.enqueue_outbox(OWNER_ID, None, conversation_id="conv-1")
+                self.store.mark_outbox_sent(receipt, 555)
+            yield
+
+        with mock.patch("bridge.upload_lock", side_effect=wait_for_pending_upload):
+            self.send_msg(2, "reply", reply_to_message=reply)
+        self.assertEqual(self.store.next_pending()["conversation_id"], "conv-1")
+
+    def test_attachments_enforce_private_known_route_and_cleanup(self):
+        self.store.set_setting("selected_conversation_id", "missing")
+        with mock.patch.object(self.telegram, "receive_file", create=True) as download:
+            self.send_msg(1, None, document=DOCUMENT)
+            self.store.upsert_route("conv-1")
+            self.store.set_setting("selected_conversation_id", "conv-1")
+            self.send_msg(2, None, document=DOCUMENT, **{"from": {"id": 2, "is_bot": False}})
+            self.send_msg(3, None, document=DOCUMENT, chat={"id": OWNER_ID, "type": "supergroup"})
+            self.send_msg(4, None, document=DOCUMENT, forward_origin={})
+            self.send_msg(5, None, document=DOCUMENT, reply_to_story={})
+            self.send_msg(6, None, document=DOCUMENT,
+                          reply_to_message={"from": {"id": BOT_ID}, "message_id": 404})
+            download.assert_not_called()
+            download.side_effect = FileError("Telegram rejected this file.")
+            self.send_msg(7, None, video_note={"file_id": "sample_note"})
+        failure = self.store.db.execute("SELECT text FROM outbox ORDER BY id DESC LIMIT 1").fetchone()[0]
+        self.assertIn("Telegram rejected this file.", failure)
+
+        def download_and_remove_route(message, directory):
+            with self.store.transaction():
+                self.store.db.execute("DELETE FROM routes WHERE conversation_id='conv-1'")
+            return self.download(message, directory)
+
+        with mock.patch.object(self.telegram, "receive_file", side_effect=download_and_remove_route, create=True):
+            self.send_msg(8, None, animation={"file_id": "sample_animation"})
+        self.assertEqual(self.store.setting("offset"), "9")
+        self.assertIsNone(self.store.next_pending())
+        self.assertFalse(list((self.state_dir / "downloads").iterdir()))
+
+    def test_send_file_cli_needs_no_sidecar_and_keeps_reply_mapping(self):
+        self.store.upsert_route("conv-1")
+        self.store.upsert_route("conv-2")
+        self.store.set_setting("selected_conversation_id", "conv-1")
+        source = self.root / "report.txt"
+        source.write_bytes(b"report")
+
+        def send(token, owner_id, path, caption):
+            self.assertEqual((token, owner_id, path, caption), (FAKE_TOKEN, OWNER_ID, source, "[redacted]"))
+            self.store.set_setting("selected_conversation_id", "conv-2")
+            return 555
+
+        argv = ["bridge.py", "--state", str(self.state_dir), "--send-file", str(source)]
+        with (
+            mock.patch("bridge.read_token", return_value=FAKE_TOKEN),
+            mock.patch("bridge.os.umask"),
+            mock.patch("bridge.AntigravityClient") as client,
+            mock.patch.object(Telegram, "request", return_value={"username": BOT_USERNAME, "id": BOT_ID}) as request,
+            mock.patch("bridge.send_file", side_effect=send) as upload,
+            mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+        ):
+            with mock.patch("sys.argv", argv + ["--caption", FAKE_TOKEN]):
+                main()
+            self.assertIn("555", stdout.getvalue())
+            with mock.patch("sys.argv", argv + ["--conversation-id", "missing"]):
+                with self.assertRaisesRegex(SystemExit, "known --conversation-id"):
+                    main()
+            upload.assert_called_once()
+            request.assert_called_once_with("getMe")
+            upload.side_effect = None
+            upload.return_value = 556
+            with mock.patch("sys.argv", argv + ["--conversation-id", "conv-1"]):
+                main()
+            upload.side_effect = FileError("Upload did not complete.")
+            with mock.patch("sys.argv", argv + ["--conversation-id", "conv-1"]):
+                with self.assertRaisesRegex(SystemExit, "Upload did not complete."):
+                    main()
+            client.assert_not_called()
+        self.assertEqual(self.store.conversation_for_bot_message(OWNER_ID, 555), "conv-1")
+        self.assertEqual(self.store.conversation_for_bot_message(OWNER_ID, 556), "conv-1")
+        self.assertIsNone(self.store.next_outbox())
+        with mock.patch.object(self.telegram, "receive_file", side_effect=self.download, create=True):
+            self.send_msg(1, None, audio={"file_id": "sample_audio"},
+                          reply_to_message={"from": {"id": BOT_ID}, "message_id": 555})
+        self.assertEqual(self.store.next_pending()["conversation_id"], "conv-1")
 
     def test_permissions_0700_and_0600(self):
         self.assertEqual(stat.S_IMODE(self.state_dir.stat().st_mode), 0o700)

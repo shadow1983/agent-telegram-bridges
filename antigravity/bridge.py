@@ -1,11 +1,14 @@
 """Owner-only Telegram bridge for Antigravity Desktop conversations."""
 
 import argparse
+from contextlib import closing, suppress
 import errno
 import json
 import os
+import re
 import select
 import signal
+import sqlite3
 import sys
 import threading
 import time
@@ -22,6 +25,7 @@ from telegram_content import (
     DEFAULT_TITLE, REPLY_LIMIT, format_multipart_reply, format_notification, format_reply, safe_title,
 )
 from telegram_transport import BOT_USERNAME, OWNER_ID, Telegram, TelegramConflict, TelegramError, read_token, require_configuration
+from telegram_files import FileError, attachment_text, has_attachment, send_file, upload_lock
 
 PAGE_SIZE = 8
 CONVERSATION_CACHE_TTL_SECONDS = 45.0
@@ -56,7 +60,7 @@ HELP_TEXT = (
     "/status — Show the status of recent requests\n"
     "/notify [on|off] — Manage notifications for completed tasks and questions\n"
     "/help — Show this help\n\n"
-    "Plain text goes to the selected chat. "
+    "Text and file attachments go to the selected chat. "
     "Replies to bot messages go to the chat that each message came from."
 )
 BOT_COMMANDS = [
@@ -89,6 +93,14 @@ def owner_private(sender, chat):
         and chat["id"] == OWNER_ID
         and chat.get("type") == "private"
     )
+
+
+def verified_bot_id(telegram):
+    me = telegram.request("getMe")
+    if (not isinstance(me, dict) or not isinstance(me.get("username"), str)
+            or me["username"].lower() != BOT_USERNAME.lower() or type(me.get("id")) is not int):
+        raise FileError("Unexpected Telegram bot identity")
+    return me["id"]
 
 
 def split_chunks(text):
@@ -747,22 +759,22 @@ class Bridge:
             return callback.get("id"), callback.get("data")
         return None, None
 
+    def _valid_message(self, message):
+        return (
+            isinstance(message, dict)
+            and owner_private(message.get("from"), message.get("chat"))
+            and type(message.get("message_id")) is int
+            and not FORWARD_FIELDS.intersection(message)
+            and message.get("external_reply") is None
+            and message.get("reply_to_story") is None
+        )
+
     def _ingest_message_in_tx(self, message):
         """Validate a message and enqueue non-command prompts inside the active transaction."""
-        if not isinstance(message, dict):
-            return None
-        if not owner_private(message.get("from"), message.get("chat")):
+        if not self._valid_message(message):
             return None
         body = message.get("text")
-        message_id = message.get("message_id")
-        if (
-            not isinstance(body, str)
-            or not body.strip()
-            or type(message_id) is not int
-            or FORWARD_FIELDS.intersection(message)
-            or message.get("external_reply") is not None
-            or message.get("reply_to_story") is not None
-        ):
+        if not isinstance(body, str) or not body.strip():
             return None
 
         stripped = body.strip()
@@ -778,33 +790,68 @@ class Bridge:
                 command = raw_cmd
             return (command.lower(), arg)
 
-        reply = message.get("reply_to_message")
-        if reply is not None:
-            reply_from = reply.get("from") if isinstance(reply, dict) else None
-            if (
-                not isinstance(reply, dict)
-                or not isinstance(reply_from, dict)
-                or reply_from.get("id") != self.bot_id
-            ):
-                return None
-            target_conv_id = self.store.conversation_for_bot_message(OWNER_ID, reply.get("message_id"))
+        target_conv_id, error = self._message_target(message)
+        if error:
+            self.store.enqueue_outbox(OWNER_ID, error)
+        if target_conv_id:
+            self.store.enqueue_inbox(OWNER_ID, OWNER_ID, message["message_id"], target_conv_id, body)
+        return None
+
+    def _message_target(self, message):
+        if message.get("reply_to_message") is not None:
+            reply_id = self._bot_reply_id(message)
+            if reply_id is None:
+                return None, None
+            target_conv_id = self.store.conversation_for_bot_message(OWNER_ID, reply_id)
             if not target_conv_id:
-                self.store.enqueue_outbox(
-                    OWNER_ID,
-                    "The original chat for this message was not found. Use /chats or /projects to choose a chat.",
-                )
-                return None
+                return None, "The original chat for this message was not found. Use /chats or /projects to choose a chat."
         else:
             target_conv_id = self.store.setting("selected_conversation_id")
             if not target_conv_id:
-                self.store.enqueue_outbox(
-                    OWNER_ID,
-                    "Use /chats or /projects to choose a chat.",
-                )
-                return None
+                return None, "Use /chats or /projects to choose a chat."
+        return target_conv_id, None
 
-        self.store.enqueue_inbox(OWNER_ID, OWNER_ID, message_id, target_conv_id, body)
+    def _bot_reply_id(self, message):
+        reply = message.get("reply_to_message")
+        if isinstance(reply, dict) and type(reply.get("message_id")) is int:
+            sender = reply.get("from")
+            if isinstance(sender, dict) and sender.get("id") == self.bot_id:
+                return reply["message_id"]
         return None
+
+    def _wait_for_upload_receipt(self, update_id, message, is_attachment):
+        if self._bot_reply_id(message) is None or not self._valid_message(message):
+            return
+        text = message.get("text")
+        if not is_attachment and (not isinstance(text, str) or not text.strip() or text.strip().startswith("/")):
+            return
+        if update_id < int(self.store.setting("offset", 0) or 0):
+            return
+        try:
+            # A local upload may be visible in Telegram before its reply route is committed.
+            with upload_lock(self.store.state_dir):
+                pass
+        except FileError as error:
+            raise TelegramError(str(error)) from None
+
+    def _prepare_attachment(self, update_id, message):
+        if update_id < int(self.store.setting("offset", 0) or 0) or not self._valid_message(message):
+            return None, None, None
+        duplicate = self.store.db.execute("""
+            SELECT 1 FROM inbox WHERE chat_id=? AND telegram_message_id=?
+        """, (OWNER_ID, message["message_id"])).fetchone()
+        if duplicate:
+            return None, None, None
+        conv_id, error = self._message_target(message)
+        if not conv_id:
+            return None, None, error
+        if self.store.get_conversation_meta(conv_id) is None:
+            return None, None, "The attachment's chat is unavailable. Use /chats or /projects to choose a chat."
+        try:
+            path = self.telegram.receive_file(message, self.store.state_dir / "downloads")
+        except FileError as error:
+            return None, None, f"Could not receive the attachment. {error}"
+        return conv_id, path, None
 
     def _handle_notify(self, arg):
         value = arg.strip().lower() if isinstance(arg, str) else ""
@@ -858,18 +905,45 @@ class Bridge:
         acknowledgment = None
         callback_data = None
         command_action = None
+        has_callback = isinstance(update.get("callback_query"), dict)
+        message = update.get("message")
+        is_attachment = not has_callback and isinstance(message, dict) and has_attachment(message)
+        if not has_callback and isinstance(message, dict):
+            self._wait_for_upload_receipt(update_id, message, is_attachment)
+        conv_id, path, error = self._prepare_attachment(update_id, message) if is_attachment else (None, None, None)
+        retained = False
+        try:
+            with self.store.transaction():
+                current_offset = int(self.store.setting("offset", 0) or 0)
+                if update_id < current_offset:
+                    return
+                if has_callback:
+                    acknowledgment, callback_data = self._extract_valid_callback(update)
+                elif is_attachment:
+                    if path is not None:
+                        if self.store.get_conversation_meta(conv_id) is None:
+                            error = "The attachment's chat is unavailable. Use /chats or /projects to choose a chat."
+                        else:
+                            body = attachment_text(path, message.get("caption"))
+                            if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}", conv_id):
+                                body = f"For an explicitly requested file reply, use `--conversation-id {conv_id}`.\n{body}"
+                            retained = self.store.enqueue_inbox(
+                                OWNER_ID, OWNER_ID, message["message_id"], conv_id, body,
+                            ) is not None
+                    if error:
+                        self.store.enqueue_outbox(OWNER_ID, error)
+                elif "message" in update:
+                    command_action = self._ingest_message_in_tx(message)
 
-        with self.store.transaction():
-            current_offset = int(self.store.setting("offset", 0) or 0)
-            if update_id < current_offset:
-                return
-            if isinstance(update.get("callback_query"), dict):
-                acknowledgment, callback_data = self._extract_valid_callback(update)
-            elif "message" in update:
-                command_action = self._ingest_message_in_tx(update.get("message"))
-
-            self.store.set_setting("offset", update_id + 1)
-            self.store.set_setting("last_update", int(time.time()))
+                self.store.set_setting("offset", update_id + 1)
+                self.store.set_setting("last_update", int(time.time()))
+            if retained:
+                path = None
+        finally:
+            if path is not None:
+                with suppress(OSError):
+                    path.unlink(missing_ok=True)
+                    path.parent.rmdir()
 
         if answer_callback and acknowledgment:
             try:
@@ -1509,13 +1583,41 @@ def configure_menu(telegram):
         print(f"Failed to configure Telegram menu: {err}", file=sys.stderr)
 
 
+def send_local_file(state_dir, path, caption, conversation_id):
+    with closing(Store(state_dir)) as store:
+        if conversation_id is None:
+            conversation_id = store.setting("selected_conversation_id")
+        if store.get_conversation_meta(conversation_id) is None:
+            raise FileError("Choose an available Antigravity chat with /chats or provide a known --conversation-id.")
+        try:
+            token = read_token()
+            telegram = Telegram(token)
+            verified_bot_id(telegram)
+        except (RuntimeError, TelegramError):
+            raise FileError("Could not verify the paired Telegram bot.") from None
+        with upload_lock(store.state_dir):
+            message_id = send_file(token, OWNER_ID, path, telegram.redact(caption))
+            try:
+                with store.transaction():
+                    row_id = store.enqueue_outbox(OWNER_ID, None, conversation_id=conversation_id)
+                    store.mark_outbox_sent(row_id, message_id)
+            except sqlite3.Error:
+                raise FileError("Telegram delivered the file, but its reply routing could not be saved.") from None
+        return message_id
+
+
 def main():
     """CLI entrypoint for the single-instance Antigravity Telegram bridge."""
     if os.name == "nt":
         fcntl.ensure_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE, help="Private state directory")
+    parser.add_argument("--send-file", type=Path, help="Send a local file to the paired Telegram owner")
+    parser.add_argument("--caption", help="Caption for --send-file")
+    parser.add_argument("--conversation-id", help="Antigravity chat for --send-file (defaults to the selected chat)")
     args = parser.parse_args()
+    if args.send_file is None and (args.caption is not None or args.conversation_id is not None):
+        parser.error("--caption and --conversation-id require --send-file")
 
     try:
         require_configuration()
@@ -1527,6 +1629,16 @@ def main():
         state_dir = ensure_private_dir(args.state)
     except RuntimeError as err:
         sys.exit(str(err))
+
+    if args.send_file is not None:
+        try:
+            message_id = send_local_file(state_dir, args.send_file, args.caption or "", args.conversation_id)
+        except FileError as error:
+            sys.exit(str(error))
+        except (OSError, RuntimeError, sqlite3.Error):
+            sys.exit("Could not read the Antigravity Telegram chat routing state.")
+        print(f"Sent Telegram file (message {message_id}).")
+        return
 
     lock_path = state_dir / "bridge.lock"
     try:
@@ -1591,22 +1703,17 @@ def main():
             telegram = Telegram(token, extra_secrets=extra_secrets)
             if parent_exited or not running:
                 return
-            me = telegram.request("getMe")
-            raw_username = me.get("username") if isinstance(me, dict) else None
-            if (
-                not isinstance(me, dict)
-                or not isinstance(raw_username, str)
-                or raw_username.lower() != BOT_USERNAME.lower()
-                or type(me.get("id")) is not int
-            ):
-                sys.exit("Unexpected Telegram bot identity")
+            try:
+                bot_id = verified_bot_id(telegram)
+            except FileError as error:
+                sys.exit(str(error))
             webhook = telegram.request("getWebhookInfo")
             if isinstance(webhook, dict) and webhook.get("url"):
                 sys.exit("Telegram bot already has a webhook")
             configure_menu(telegram)
 
             store = Store(state_dir)
-            bridge = Bridge(telegram, store, client, me["id"])
+            bridge = Bridge(telegram, store, client, bot_id)
 
             try:
                 while running:

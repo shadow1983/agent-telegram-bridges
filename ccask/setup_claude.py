@@ -26,7 +26,9 @@ if WINDOWS:
 else:
     import fcntl
 
+SHARED_MODULE = "telegram_files.py"
 SCRIPTS = (
+    SHARED_MODULE,
     "ccask.py", "ccask_away.py", "ccask_common.py", "ccask_listen.py", "ccask_send.py",
     "telegram_content.py",
 )
@@ -162,12 +164,13 @@ def preflight(home, claude_dir, hooks_dir, market, settings_path, python):
     for path in (settings_path, *(hooks_dir / name for name in SCRIPTS),
                  *(market / name for name in MARKET_FILES)):
         check_path(path)
+    existing_shared_module(hooks_dir / SHARED_MODULE)
     read_settings(settings_path)
     return str(Path(claude).absolute())
 
 
 def source_path(name):
-    return (SOURCE.parent if name == "winbridge.py" else SOURCE) / name
+    return (SOURCE.parent if name in (SHARED_MODULE, "winbridge.py") else SOURCE) / name
 
 
 def existing_bytes(path):
@@ -177,6 +180,14 @@ def existing_bytes(path):
         return path.read_bytes()
     except FileNotFoundError:
         return None
+
+
+def existing_shared_module(path):
+    check_path(path)
+    content = existing_bytes(path)
+    if content is not None and content.partition(b"\n")[0].rstrip(b"\r") != b"# Managed by agent-telegram-bridges.":
+        raise SetupError("An unmanaged telegram_files.py already exists in the Claude hooks directory.")
+    return content
 
 
 def atomic_write(path, content, *, previous=UNCONDITIONAL):
@@ -228,7 +239,9 @@ def copy_market(hooks_dir, market, python, home):
     module = bind_literal(module, b"const INSTALL_HOME: string | undefined = undefined",
                           f"const INSTALL_HOME: string | undefined = {json.dumps(str(home))}")
     for name in SCRIPTS:
-        atomic_write(hooks_dir / name, common if name == "ccask_common.py" else source_path(name).read_bytes())
+        target = hooks_dir / name
+        previous = existing_shared_module(target) if name == SHARED_MODULE else UNCONDITIONAL
+        atomic_write(target, common if name == "ccask_common.py" else source_path(name).read_bytes(), previous=previous)
     make_dir(market)
     make_dir(market / "mods")
     make_dir(market / MOD)

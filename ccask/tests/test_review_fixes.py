@@ -35,7 +35,7 @@ class P1DropNotices(ListenBase):
         self.assertEqual(res["text"], 'fresh')
         self.assertEqual(len(notices(self.tg)), 1)
         self.assertIn('Message is over 15 minutes old', notices(self.tg)[0])
-        self.assertIn('Only text and captions are supported', notices(self.tg)[0])
+        self.assertIn('no supported text or file', notices(self.tg)[0])
 
     def test_nobody_listening_reported(self):
         p = self.poller()                    # No registrations, so seen is empty
@@ -130,16 +130,16 @@ class P3Content(ListenBase):
         self.assertEqual(notices(self.tg), [])
 
     def test_caption_delivered_with_attachment_flag(self):
-        self.tg.add_message(caption='look at the screenshot', photo=[{"file_id": "x"}])
+        self.tg.add_message(caption='look at the screenshot')
         _, res, _ = self.run_listen("--timeout", "5", "--project", "p")
         self.assertEqual((res["text"], res["has_attachment"]), ('look at the screenshot', True))
         self.assertNotIn("forwarded", res)
 
     def test_non_text_reported_unsupported(self):
-        self.tg.add_message(voice={"file_id": "x"})
+        self.tg.add_message(sticker={"file_id": "x"})
         _, res, _ = self.run_listen("--timeout", "1", "--project", "p")
         self.assertIsNone(res["text"])
-        self.assertIn('Only text and captions are supported', notices(self.tg)[0])
+        self.assertIn('no supported text or file', notices(self.tg)[0])
 
 
 class P4Registrations(ListenBase):

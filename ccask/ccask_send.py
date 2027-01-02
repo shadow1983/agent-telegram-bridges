@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Send text from stdin to the Telegram owner on behalf of a project.
+"""Send text or a local file to the Telegram owner on behalf of a project.
 
   echo "message" | python3 ccask_send.py --project NAME
 
 Each message starts with "[NAME] ". NAME defaults to the current directory name.
 Long text is split into messages of up to 4096 UTF-16 code units. Messages use
 plain text. Stored message IDs let ccask_listen.py route replies to the project.
+
+  python3 ccask_send.py --send-file PATH [--caption TEXT] [--project NAME | --session SESSION_KEY]
+
+Send a local file explicitly as a Telegram document, without reading stdin.
+Use --session with an s-xxxxxxxx key to route replies to that exact session.
 
   python3 ccask_send.py --outbox FILE
 
@@ -26,6 +31,7 @@ import sys
 
 import ccask_common as common
 from telegram_content import format_multipart_reply, safe_title
+import telegram_files
 
 SENT, FAILED, RETRY = 0, 1, 3    # send_outbox results and exit codes
 
@@ -108,12 +114,65 @@ def send_outbox(path, token, chat_id):
     return SENT
 
 
+def send_local_file(args, project):
+    try:
+        token, chat_id = common.load_config()
+    except common.ConfigError as e:
+        print(f"ccask_send: {e}", file=sys.stderr)
+        return 2
+
+    key = args.session or project
+    caption = (args.caption or "").replace(token, "[redacted]")
+    message_id = None
+    try:
+        with telegram_files.upload_lock(common.state_dir()):
+            sessions = common.sessions()
+            if common.is_session(key):
+                key = key.lower()
+                if not sessions.get(key, {}).get("live"):
+                    print("ccask_send: The requested session is unavailable. Choose an open session.",
+                          file=sys.stderr)
+                    return FAILED
+            elif not args.project:
+                matches = [k for k, s in sessions.items()
+                           if s["live"] and common.safe_project(s["project"]) == project]
+                if len(matches) == 1:
+                    key = matches[0]
+                elif matches:
+                    print("ccask_send: Several sessions match this project. Use --session to choose one.",
+                          file=sys.stderr)
+                    return FAILED
+            message_id = telegram_files.send_file(token, chat_id, args.send_file, caption)
+            common.record_sent(message_id, key, sessions.get(key, {}).get("title"))
+    except Exception as e:
+        if message_id is not None:
+            message = "File sent to Telegram. Reply routing could not be saved. Do not resend the file."
+        elif isinstance(e, telegram_files.FileError):
+            message = str(e)
+        else:
+            message = "Could not access the local file upload state."
+        print(f"ccask_send: {message}", file=sys.stderr)
+        return FAILED
+    return SENT
+
+
 def main(argv=None, stdin=None):
-    parser = argparse.ArgumentParser(description="Send text from stdin to Telegram.")
-    parser.add_argument("--project", default="")
-    parser.add_argument("--outbox", metavar="FILE", help="send a session reply from a file")
+    parser = argparse.ArgumentParser(description="Send text or a local file to the Telegram owner.")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--project", default="")
+    target.add_argument("--session", type=str.lower, metavar="SESSION_KEY",
+                        help="route file replies to a session key such as s-12345678")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--outbox", metavar="FILE", help="send a session reply from a file")
+    mode.add_argument("--send-file", type=pathlib.Path, metavar="PATH",
+                      help="send a local file to the owner as a Telegram document")
+    parser.add_argument("--caption", help="add a caption to --send-file")
     parser.add_argument("--version", action="version", version=common.VERSION)
     args = parser.parse_args(argv)
+    if args.session is not None and not common.is_session(args.session):
+        parser.error("--session requires an s-xxxxxxxx session key")
+    if (args.caption is not None or args.session is not None) and args.send_file is None:
+        parser.error("--caption and --session require --send-file")
     if args.outbox:
         try:
             token, chat_id = common.load_config()
@@ -122,6 +181,9 @@ def main(argv=None, stdin=None):
             return 2
         return send_outbox(pathlib.Path(args.outbox), token, chat_id)
     project = common.project_name(args.project)
+
+    if args.send_file is not None:
+        return send_local_file(args, project)
 
     text = (stdin or sys.stdin).read()
     if not text.strip():

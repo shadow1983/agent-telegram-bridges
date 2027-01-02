@@ -1,8 +1,10 @@
 """The single Telegram poller. The event watcher handles native Codex dispatch."""
 
 import argparse
+from contextlib import closing, suppress
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -17,6 +19,7 @@ from native_content import safe_title
 from native_dispatch import ACTIVATION_KEY, HISTORY, close_uncertain
 from native_queue import Queue, STATE
 from telegram_transport import BOT_USERNAME, OWNER_ID, Telegram, TelegramConflict, TelegramError, read_token, require_configuration
+from telegram_files import FileError, attachment_text, has_attachment, send_file, upload_lock
 
 LOCK = Path.home() / ".local/state/codex-telegram-bridge/bridge.lock"
 HELP = (
@@ -25,7 +28,7 @@ HELP = (
     "/status — Show the status of recent requests\n"
     "/close N — Close a request with unconfirmed delivery after checking the Codex chat\n"
     "/help — Show this help\n\n"
-    "Plain text goes to the selected chat. "
+    "Text and file attachments go to the selected chat. "
     "To continue in another chat, reply to a bot message from that chat. "
     "If the chat is busy, the request stays queued. "
     "Approve actions and respond to app prompts in Codex."
@@ -42,6 +45,14 @@ def owner_private(sender, chat):
             and sender.get("is_bot") is False
             and type(chat.get("id")) is int and chat["id"] == OWNER_ID
             and chat.get("type") == "private")
+
+
+def verified_bot_id(telegram):
+    me = telegram.request("getMe")
+    if (not isinstance(me, dict) or not isinstance(me.get("username"), str)
+            or me["username"].lower() != BOT_USERNAME.lower() or type(me.get("id")) is not int):
+        raise FileError("Unexpected Telegram bot identity")
+    return me["id"]
 
 
 class Bridge:
@@ -98,14 +109,16 @@ class Bridge:
         self.queue.set_setting("selected", route)
         self.queue.output(OWNER_ID, f"Codex chat · {safe_title(row['title'])}", row["thread_id"], row["host_id"])
 
+    def valid_message(self, message):
+        return (isinstance(message, dict) and self.current_message(message)
+                and owner_private(message.get("from"), message.get("chat"))
+                and type(message.get("message_id")) is int and not FORWARD_FIELDS.intersection(message))
+
     def message(self, message):
-        if (not self.current_message(message)
-                or not owner_private(message.get("from", {}), message.get("chat", {}))):
+        if not self.valid_message(message):
             return
         body = message.get("text")
-        message_id = message.get("message_id")
-        if (not isinstance(body, str) or not body.strip() or type(message_id) is not int
-                or FORWARD_FIELDS.intersection(message)):
+        if not isinstance(body, str) or not body.strip():
             return
         command, _, arg = body.strip().partition(" ")
         if command.startswith("/"):
@@ -156,28 +169,58 @@ class Bridge:
                 self.queue.output(OWNER_ID, HELP)
             return
 
-        if "external_reply" in message or "reply_to_story" in message:
-            return
-        if self.routes is not None and not self.fresh(message):
-            return
+        row, error = self.message_target(message)
+        if error:
+            self.queue.output(OWNER_ID, error)
+        if row is not None:
+            self.enqueue_message(message["message_id"], row, body)
+
+    def message_target(self, message):
+        if ("external_reply" in message or "reply_to_story" in message
+                or (self.routes is not None and not self.fresh(message))):
+            return None, None
         if "reply_to_message" in message:
-            reply = message["reply_to_message"]
-            if not isinstance(reply, dict) or type(reply.get("message_id")) is not int:
-                return
-            sender = reply.get("from")
-            if not isinstance(sender, dict) or sender.get("id") != self.bot_id:
-                return
+            reply_id = self.bot_reply_id(message)
+            if reply_id is None:
+                return None, None
             sent = self.queue.db.execute("""
                 SELECT registry.route FROM outbox
                 JOIN registry USING(thread_id,host_id)
                 WHERE chat_id=? AND telegram_message_id=? AND state='sent' AND registry.active=1
-            """, (OWNER_ID, reply.get("message_id"))).fetchone()
+            """, (OWNER_ID, reply_id)).fetchone()
             row = self.route(sent["route"]) if sent else None
         else:
             row = self.route(self.queue.setting("selected"))
         if row is None:
-            self.queue.output(OWNER_ID, "Use /chats to choose an available chat.")
+            return None, "Use /chats to choose an available chat."
+        return row, None
+
+    def bot_reply_id(self, message):
+        reply = message.get("reply_to_message")
+        if isinstance(reply, dict) and type(reply.get("message_id")) is int:
+            sender = reply.get("from")
+            if isinstance(sender, dict) and sender.get("id") == self.bot_id:
+                return reply["message_id"]
+        return None
+
+    def wait_for_upload_receipt(self, update_id, message, is_attachment):
+        if (self.bot_reply_id(message) is None or not self.valid_message(message)
+                or "external_reply" in message or "reply_to_story" in message):
             return
+        text = message.get("text")
+        if not is_attachment and (not isinstance(text, str) or not text.strip() or text.strip().startswith("/")):
+            return
+        if (update_id < int(self.queue.setting("offset", 0))
+                or (self.routes is not None and not self.fresh(message))):
+            return
+        try:
+            # A local upload may be visible in Telegram before its reply route is committed.
+            with upload_lock(self.queue.state):
+                pass
+        except FileError as error:
+            raise TelegramError(str(error)) from None
+
+    def enqueue_message(self, message_id, row, body):
         request = self.queue.db.execute("""
             INSERT OR IGNORE INTO inbox(user_id,chat_id,telegram_message_id,thread_id,host_id,text)
             VALUES(?,?,?,?,?,?) RETURNING id
@@ -186,34 +229,80 @@ class Bridge:
             title = safe_title(row["title"])
             self.queue.output(OWNER_ID, f"Received #{request['id']} · {title}",
                               row["thread_id"], row["host_id"], inbox_id=request["id"])
+        return request is not None
+
+    def prepare_attachment(self, update_id, message):
+        if update_id < int(self.queue.setting("offset", 0)) or not self.valid_message(message):
+            return None, None, None
+        duplicate = self.queue.db.execute("""
+            SELECT 1 FROM inbox WHERE chat_id=? AND telegram_message_id=?
+        """, (OWNER_ID, message["message_id"])).fetchone()
+        if duplicate:
+            return None, None, None
+        row, error = self.message_target(message)
+        if row is None:
+            return None, None, error
+        try:
+            path = self.telegram.receive_file(message, self.queue.state / "downloads")
+        except FileError as error:
+            return None, None, f"Could not receive the attachment. {error}"
+        return row["route"], path, None
 
     def apply(self, update):
         update_id = update.get("update_id")
         if type(update_id) is not int:
             raise ValueError("Telegram update has no integer id")
         callback = update.get("callback_query")
+        message = update.get("message")
         acknowledgment = None
-        with self.queue.db:
-            self.queue.db.execute("BEGIN IMMEDIATE")
-            if update_id < int(self.queue.setting("offset", 0)):
-                return
-            if callback:
-                message = callback.get("message", {})
-                if (self.current_message(message)
-                        and owner_private(callback.get("from", {}), message.get("chat", {}))
-                        and message.get("from", {}).get("id") == self.bot_id):
-                    acknowledgment = callback.get("id")
-                    data = callback.get("data")
-                    if isinstance(data, str):
-                        kind, _, value = data.partition(":")
-                        if kind == "chat" and len(value) == 32:
-                            self.select(value)
-                        if kind == "page" and len(value) <= 6 and value.isascii() and value.isdecimal():
-                            self.selector(int(value))
-            elif "message" in update:
-                self.message(update["message"])
-            self.queue.set_setting("offset", update_id + 1)
-            self.queue.set_setting("last_update", int(time.time()))
+        is_attachment = not callback and isinstance(message, dict) and has_attachment(message)
+        if not callback and isinstance(message, dict):
+            self.wait_for_upload_receipt(update_id, message, is_attachment)
+        route, path, error = self.prepare_attachment(update_id, message) if is_attachment else (None, None, None)
+        retained = False
+        try:
+            with self.queue.db:
+                self.queue.db.execute("BEGIN IMMEDIATE")
+                if update_id < int(self.queue.setting("offset", 0)):
+                    return
+                if callback:
+                    message = callback.get("message", {})
+                    if (self.current_message(message)
+                            and owner_private(callback.get("from", {}), message.get("chat", {}))
+                            and message.get("from", {}).get("id") == self.bot_id):
+                        acknowledgment = callback.get("id")
+                        data = callback.get("data")
+                        if isinstance(data, str):
+                            kind, _, value = data.partition(":")
+                            if kind == "chat" and len(value) == 32:
+                                self.select(value)
+                            if kind == "page" and len(value) <= 6 and value.isascii() and value.isdecimal():
+                                self.selector(int(value))
+                elif is_attachment:
+                    if path is not None:
+                        row = self.route(route)
+                        if row is None:
+                            error = "The attachment's chat is unavailable. Use /chats to choose a chat."
+                        else:
+                            body = attachment_text(path, message.get("caption"))
+                            thread_id = row["thread_id"]
+                            if (row["host_id"] == "local" and isinstance(thread_id, str)
+                                    and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}", thread_id)):
+                                body = f"For an explicitly requested file reply, use `--thread-id {thread_id}`.\n{body}"
+                            retained = self.enqueue_message(message["message_id"], row, body)
+                    if error:
+                        self.queue.output(OWNER_ID, error)
+                elif "message" in update:
+                    self.message(message)
+                self.queue.set_setting("offset", update_id + 1)
+                self.queue.set_setting("last_update", int(time.time()))
+            if retained:
+                path = None
+        finally:
+            if path is not None:
+                with suppress(OSError):
+                    path.unlink(missing_ok=True)
+                    path.parent.rmdir()
         if acknowledgment:
             try:
                 self.telegram.request("answerCallbackQuery", callback_query_id=acknowledgment)
@@ -270,24 +359,77 @@ class Bridge:
             self.apply(update)
 
 
+def send_local_file(path, caption, thread_id):
+    from native_alerts import current_routes
+
+    try:
+        routes = current_routes(STATE)
+        queue = Queue(STATE)
+    except (OSError, RuntimeError, sqlite3.Error, ValueError):
+        raise FileError("Codex Telegram state is unavailable. Run the installer to diagnose setup.") from None
+    with closing(queue.db):
+        if thread_id is None:
+            row = queue.db.execute("""
+                SELECT thread_id FROM registry WHERE active=1 AND host_id='local' AND route=?
+            """, (queue.setting("selected"),)).fetchone()
+        else:
+            row = queue.db.execute("""
+                SELECT thread_id FROM registry WHERE active=1 AND host_id='local' AND thread_id=?
+            """, (thread_id,)).fetchone()
+        if row is None or row["thread_id"] not in routes:
+            raise FileError("Choose an available Codex chat with /chats or provide an eligible --thread-id.")
+        try:
+            token = read_token()
+            telegram = Telegram(token)
+            verified_bot_id(telegram)
+        except (RuntimeError, TelegramError):
+            raise FileError("Could not verify the paired Telegram bot.") from None
+        with upload_lock(queue.state):
+            message_id = send_file(token, OWNER_ID, path, telegram.redact(caption))
+            try:
+                with queue.db:
+                    queue.db.execute("""
+                        INSERT INTO outbox(chat_id,thread_id,host_id,state,telegram_message_id)
+                        VALUES(?,?,'local','sent',?)
+                    """, (OWNER_ID, row["thread_id"], message_id))
+            except sqlite3.Error:
+                raise FileError("Telegram delivered the file, but its reply routing could not be saved.") from None
+        return message_id
+
+
 def main():
     from native_alerts import current_routes, read_config
 
     if os.name == "nt":
         fcntl.ensure_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument("--send-file", type=Path, help="Send a local file to the paired Telegram owner")
+    parser.add_argument("--caption", help="Caption for --send-file")
+    parser.add_argument("--thread-id", help="Codex chat for --send-file (defaults to the selected chat)")
+    args = parser.parse_args()
+    if args.send_file is None and (args.caption is not None or args.thread_id is not None):
+        parser.error("--caption and --thread-id require --send-file")
     try:
         require_configuration()
     except RuntimeError as error:
         sys.exit(str(error))
+    if os.name != "nt":
+        os.umask(0o077)
+    if args.send_file is not None:
+        try:
+            message_id = send_local_file(args.send_file, args.caption or "", args.thread_id)
+        except FileError as error:
+            sys.exit(str(error))
+        except sqlite3.Error:
+            sys.exit("Could not read the Codex Telegram chat routing state.")
+        print(f"Sent Telegram file (message {message_id}).")
+        return
     if os.name == "nt":
         try:
             handle = os.fdopen(fcntl.open_lock(LOCK), "r+b")
         except OSError:
             sys.exit("The Codex Telegram poller lock is not private or could not be opened.")
     else:
-        os.umask(0o077)
         LOCK.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         handle = LOCK.open("a")
     with handle as lock:
@@ -300,13 +442,14 @@ def main():
             telegram = Telegram(read_token())
         except (OSError, RuntimeError, ValueError):
             sys.exit("Codex Telegram state or credentials are unavailable. Run the installer to diagnose setup.")
-        me = telegram.request("getMe")
-        if me.get("username", "").lower() != BOT_USERNAME.lower():
-            sys.exit("Unexpected Telegram bot identity")
+        try:
+            bot_id = verified_bot_id(telegram)
+        except FileError as error:
+            sys.exit(str(error))
         if telegram.request("getWebhookInfo").get("url"):
             sys.exit("Telegram bot already has a webhook")
         ingress_floor = config["activated_at_ms"] // 1000 + 1
-        bridge = Bridge(telegram, Queue(), me["id"], routes={}, ingress_floor=ingress_floor)
+        bridge = Bridge(telegram, Queue(), bot_id, routes={}, ingress_floor=ingress_floor)
         while True:
             try:
                 bridge.routes = current_routes(STATE)
